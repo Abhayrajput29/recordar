@@ -1,0 +1,10 @@
+{
+  "mode": "offline",
+  "prompt_version": "2.0.0",
+  "timestamp": "2026-12-25T08:09:37.037Z",
+  "total_eval_examples": 1393,
+  "prompt_boundary_wrapped": "1393/1393",
+  "injection_flagged": "10/10",
+  "valid_reference_datetimes": "1393/1393",
+  "status": "PASS"
+}

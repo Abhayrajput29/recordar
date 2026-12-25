@@ -1,0 +1,788 @@
+import { DateTime } from 'luxon';
+import { loadConfig } from '../../config/env';
+import { logger } from '../../config/logger';
+import { isValidUuid } from '../../utils/sanitization';
+import {
+  RecurrenceRule,
+  ReminderRecord,
+  SupportedLanguage,
+  UserRecord,
+} from '../../shared/types';
+import { AIIntentEngine } from '../ai/ai.engine';
+import { ExtractedAction } from '../ai/ai.schema';
+import { MessageRepository } from '../messaging/message.repository';
+import { PendingActionRepository } from '../messaging/pending-action.repository';
+import { NotesService } from '../notes/notes.service';
+import { NotificationService } from '../notifications/notification.service';
+import { PreferencesRepository } from '../preferences/preferences.repository';
+import { ProactiveService } from '../proactive/proactive.service';
+import { formatRecurrenceSummary } from '../recurrence/recurrence.service';
+import { formatFriendlyDateTime } from '../reminders/date-formatter';
+import { ReminderRepository } from '../reminders/reminder.repository';
+import { ReminderService } from '../reminders/reminder.service';
+import { MediaExtractionService } from '../transcription/media-extraction.service';
+import { TranscriptionService } from '../transcription/transcription.service';
+import { UserRepository } from '../users/user.repository';
+import { WhatsAppClient } from '../whatsapp/whatsapp.client';
+import { NormalizedIncomingMessage } from '../whatsapp/whatsapp.types';
+
+export interface IncomingProcessorDeps {
+  userRepo: UserRepository;
+  prefsRepo: PreferencesRepository;
+  messageRepo: MessageRepository;
+  pendingActionRepo: PendingActionRepository;
+  reminderRepo: ReminderRepository;
+  reminderService: ReminderService;
+  notesService: NotesService;
+  proactiveService: ProactiveService;
+  aiEngine: AIIntentEngine;
+  transcriptionService: TranscriptionService;
+  mediaExtractionService: MediaExtractionService;
+  whatsappClient: WhatsAppClient;
+  notificationService: NotificationService;
+}
+
+export class IncomingMessageProcessor {
+  constructor(private readonly deps: IncomingProcessorDeps) {}
+
+  async process(params: {
+    messageRecordId: string;
+    userId: string;
+    message: NormalizedIncomingMessage;
+  }): Promise<string> {
+    const { messageRecordId, userId, message } = params;
+
+    const user = await this.deps.userRepo.findById(userId);
+    if (!user) {
+      throw new Error(`User ${userId} not found`);
+    }
+
+    await this.deps.messageRepo.updateProcessingStatus(messageRecordId, 'processing');
+    await this.deps.whatsappClient.markAsRead(message.whatsappMessageId);
+
+    try {
+      // Handle interactive button replies directly (fast path, deterministic)
+      if (message.interactiveReplyId) {
+        const reply = await this.handleInteractiveReply(user, message.interactiveReplyId);
+        if (reply) {
+          await this.deps.notificationService.sendReply(user, reply, {
+            replyToMessageId: message.whatsappMessageId,
+          });
+          await this.deps.messageRepo.updateProcessingStatus(messageRecordId, 'processed');
+          return reply;
+        }
+      }
+
+      // Extract text depending on message type (text / voice / image / document)
+      let contentText = message.text ?? message.caption ?? '';
+      let sourceKind: 'text' | 'voice' | 'image_ocr' | 'document_ocr' = 'text';
+      let transcriptionText: string | undefined;
+      let extractedDocText: string | undefined;
+
+      if (message.type === 'audio' && message.mediaId) {
+        sourceKind = 'voice';
+        const media = await this.deps.whatsappClient.downloadMedia(message.mediaId);
+        const transcription = await this.deps.transcriptionService.transcribeBuffer(
+          media.buffer,
+          message.mediaMimeType ?? media.mimeType,
+          message.whatsappMessageId
+        );
+
+        transcriptionText = transcription.text;
+        if (transcription.lowConfidence || !transcription.text.trim()) {
+          const askRepeat =
+            user.preferred_language === 'hi'
+              ? 'माफ़ कीजिए, वॉइस नोट साफ़ सुनाई नहीं दिया। कृपया दोबारा बोलकर या लिखकर भेज दें।'
+              : user.preferred_language === 'hinglish'
+              ? 'Sorry, voice note clearly samajh nahi aaya. Ek baar repeat ya type kar doge?'
+              : "Sorry, I couldn't hear that voice note clearly. Could you repeat it or type the details?";
+          await this.deps.messageRepo.updateProcessingStatus(messageRecordId, 'processed', {
+            transcription: transcriptionText,
+          });
+          await this.deps.notificationService.sendReply(user, askRepeat, {
+            replyToMessageId: message.whatsappMessageId,
+          });
+          return askRepeat;
+        }
+        contentText = transcription.text;
+      } else if (message.type === 'image' && message.mediaId) {
+        sourceKind = 'image_ocr';
+        const media = await this.deps.whatsappClient.downloadMedia(message.mediaId);
+        const ocr = await this.deps.mediaExtractionService.extractTextFromImage(
+          media.buffer,
+          message.mediaMimeType ?? media.mimeType
+        );
+        extractedDocText = ocr;
+        contentText = [message.caption, ocr].filter(Boolean).join('\n').trim();
+        if (!contentText) {
+          const reply = "I couldn't find readable text in that image. Should I save a note about it if you share a caption?";
+          await this.deps.notificationService.sendReply(user, reply, {
+            replyToMessageId: message.whatsappMessageId,
+          });
+          await this.deps.messageRepo.updateProcessingStatus(messageRecordId, 'processed');
+          return reply;
+        }
+      } else if (message.type === 'document' && message.mediaId) {
+        sourceKind = 'document_ocr';
+        const media = await this.deps.whatsappClient.downloadMedia(message.mediaId);
+        const parsed = await this.deps.mediaExtractionService.extractTextFromDocument(
+          media.buffer,
+          message.mediaMimeType ?? media.mimeType,
+          message.mediaFilename
+        );
+        extractedDocText = parsed;
+        contentText = [message.caption, parsed].filter(Boolean).join('\n').trim();
+        if (!contentText) {
+          const reply =
+            "I couldn't extract text from that document format yet. Try sending a PDF, text file, or forwarding the key text.";
+          await this.deps.notificationService.sendReply(user, reply, {
+            replyToMessageId: message.whatsappMessageId,
+          });
+          await this.deps.messageRepo.updateProcessingStatus(messageRecordId, 'processed');
+          return reply;
+        }
+      } else if (message.type === 'unsupported') {
+        const reply =
+          'I can understand text messages, voice notes, forwarded messages, images with text, and PDF/text documents.';
+        await this.deps.notificationService.sendReply(user, reply, {
+          replyToMessageId: message.whatsappMessageId,
+        });
+        await this.deps.messageRepo.updateProcessingStatus(messageRecordId, 'ignored');
+        return reply;
+      }
+
+      if (!contentText.trim()) {
+        await this.deps.messageRepo.updateProcessingStatus(messageRecordId, 'ignored');
+        return '';
+      }
+
+      // Fast path: auto-stop any active repeating ("nag until reply") alarm on matching reply
+      const ackReply = await this.tryAcknowledgeActiveNag(user, contentText);
+      if (ackReply) {
+        await this.deps.messageRepo.updateProcessingStatus(messageRecordId, 'processed', {
+          transcription: transcriptionText,
+          extractedText: extractedDocText,
+        });
+        await this.deps.notificationService.sendReply(user, ackReply, {
+          replyToMessageId: message.whatsappMessageId,
+        });
+        return ackReply;
+      }
+
+      // Gather rich context for AI intent understanding
+      const [prefs, recentMessages, activeReminders, recentNotes, openPending] =
+        await Promise.all([
+          this.deps.prefsRepo.getOrCreate(user.id, {
+            timezone: user.timezone,
+            preferredLanguage: user.preferred_language,
+          }),
+          this.deps.messageRepo.findRecentByUser(user.id, 10),
+          this.deps.reminderRepo.listByScope(user.id, user.timezone, 'all', 20),
+          this.deps.notesService.listNotes(user.id),
+          this.deps.pendingActionRepo.findOpenByUser(user.id),
+        ]);
+
+      const analysis = await this.deps.aiEngine.analyzeMessage(contentText, {
+        nowIso: DateTime.now().setZone(prefs.timezone).toISO() ?? new Date().toISOString(),
+        timezone: prefs.timezone,
+        preferredLanguage: prefs.preferred_language,
+        preferences: prefs,
+        recentMessages: recentMessages.map((m) => ({
+          direction: m.direction,
+          content: m.transcription ?? m.extracted_text ?? m.original_content ?? '',
+          createdAt: new Date(m.created_at).toISOString(),
+        })),
+        activeReminders: activeReminders.map((r) => ({
+          id: r.id,
+          title: r.title,
+          due_at: r.due_at,
+          status: r.status,
+          recurrence_rule: r.recurrence_rule,
+        })),
+        recentNotes: recentNotes.slice(0, 10).map((n) => ({
+          id: n.id,
+          title: n.title,
+          category: n.category,
+          content: n.content,
+        })),
+        openPendingAction: openPending,
+        isForwarded: message.isForwarded,
+        sourceKind,
+      });
+
+      const responseLanguage: SupportedLanguage = analysis.language ?? prefs.preferred_language;
+      const replyLines: string[] = [];
+
+      for (const action of analysis.actions) {
+        const outcome = await this.executeAction({
+          action,
+          user,
+          prefs,
+          language: responseLanguage,
+          messageRecordId,
+          rawText: contentText,
+          isForwarded: message.isForwarded,
+          openPending,
+        });
+        if (outcome) {
+          replyLines.push(outcome);
+        }
+      }
+
+      const finalReply =
+        replyLines.join('\n\n').trim() ||
+        analysis.assistant_reply ||
+        'Got it! Let me know if you need anything else.';
+
+      await this.deps.messageRepo.updateProcessingStatus(messageRecordId, 'processed', {
+        transcription: transcriptionText,
+        extractedText: extractedDocText,
+      });
+
+      await this.deps.notificationService.sendReply(user, finalReply, {
+        replyToMessageId: message.whatsappMessageId,
+      });
+
+      return finalReply;
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      logger.error({ err, messageRecordId, userId }, 'Failed to process incoming message');
+      await this.deps.messageRepo.updateProcessingStatus(messageRecordId, 'failed', {
+        error: errMsg,
+      });
+      throw err;
+    }
+  }
+
+  private async handleInteractiveReply(
+    user: UserRecord,
+    replyId: string
+  ): Promise<string | null> {
+    if (replyId.startsWith('done:')) {
+      const reminderId = replyId.slice('done:'.length);
+      const completed = await this.deps.reminderService.completeReminder(reminderId, user.id);
+      return completed
+        ? `Done! Marked "${completed.title}" as completed.`
+        : "I couldn't find that reminder.";
+    }
+    if (replyId.startsWith('snooze15:')) {
+      const reminderId = replyId.slice('snooze15:'.length);
+      const snoozed = await this.deps.reminderService.snoozeReminder(reminderId, user.id, 15);
+      return snoozed
+        ? `Snoozed "${snoozed.title}" for 15 minutes.`
+        : "I couldn't find that reminder.";
+    }
+    if (replyId.startsWith('snooze60:')) {
+      const reminderId = replyId.slice('snooze60:'.length);
+      const snoozed = await this.deps.reminderService.snoozeReminder(reminderId, user.id, 60);
+      return snoozed
+        ? `Snoozed "${snoozed.title}" for 1 hour.`
+        : "I couldn't find that reminder.";
+    }
+    return null;
+  }
+
+  private async executeAction(params: {
+    action: ExtractedAction;
+    user: UserRecord;
+    prefs: {
+      timezone: string;
+      preferred_language: SupportedLanguage;
+      default_reminder_advance_minutes: number;
+      proactive_suggestions_enabled: boolean;
+    };
+    language: SupportedLanguage;
+    messageRecordId: string;
+    rawText: string;
+    isForwarded: boolean;
+    openPending: Awaited<ReturnType<PendingActionRepository['findOpenByUser']>>;
+  }): Promise<string> {
+    const { action, user, prefs, language, messageRecordId, rawText, isForwarded, openPending } =
+      params;
+
+    // Handle confirmation/decline of an open pending action
+    if (action.intent === 'DECLINE_PENDING' && openPending) {
+      await this.deps.pendingActionRepo.resolve(openPending.id);
+      return 'Okay, skipped it.';
+    }
+
+    if (action.intent === 'CONFIRM_PENDING' && openPending) {
+      await this.deps.pendingActionRepo.resolve(openPending.id);
+      const payload = openPending.payload as {
+        intent?: string;
+        title?: string;
+        due_at?: string;
+        content?: string;
+        category?: string;
+        recurrence?: RecurrenceRule | null;
+      };
+      if (payload.intent === 'CREATE_NOTE') {
+        const note = await this.deps.notesService.saveNote({
+          userId: user.id,
+          title: payload.title ?? 'Saved note',
+          content: payload.content ?? rawText,
+          category: payload.category ?? 'general',
+          sourceMessageId: messageRecordId,
+        });
+        return `Saved note: "${note.title}".`;
+      }
+      if (
+        (payload.intent === 'CREATE_REMINDER' ||
+          payload.intent === 'CREATE_RECURRING_REMINDER') &&
+        payload.due_at
+      ) {
+        const dueDate = DateTime.fromISO(payload.due_at).toJSDate();
+        const { reminder } = await this.deps.reminderService.createReminder({
+          userId: user.id,
+          title: payload.title ?? 'Reminder',
+          dueAt: dueDate,
+          timezone: prefs.timezone,
+          recurrenceRule: payload.recurrence ?? null,
+          advanceMinutes: prefs.default_reminder_advance_minutes,
+          sourceMessageId: messageRecordId,
+        });
+        const when = formatFriendlyDateTime(dueDate, prefs.timezone, language);
+        return `Done! I'll remind you ${when} to ${reminder.title}.`;
+      }
+      return 'Confirmed!';
+    }
+
+    // Confidence guard: never automatically mutate reminders based on low-confidence AI output
+    const mutatingIntents = new Set([
+      'CREATE_REMINDER',
+      'CREATE_RECURRING_REMINDER',
+      'UPDATE_REMINDER',
+      'DELETE_REMINDER',
+      'COMPLETE_REMINDER',
+    ]);
+    const minConfidence = loadConfig().AI_MIN_CONFIDENCE;
+    const isLowConfidenceMutation =
+      mutatingIntents.has(action.intent) && action.confidence < minConfidence;
+
+    // Clarification required or missing/uncertain/low-confidence time
+    if (
+      action.needs_clarification ||
+      action.intent === 'CLARIFICATION_REQUIRED' ||
+      isLowConfidenceMutation
+    ) {
+      await this.deps.pendingActionRepo.create({
+        userId: user.id,
+        sourceMessageId: messageRecordId,
+        actionType: isForwarded ? 'forwarded_confirm' : 'clarification',
+        payload: {
+          intent: action.intent,
+          title: action.title ?? undefined,
+          due_at: action.due_at ?? undefined,
+          content: action.description ?? rawText,
+          category: action.note_category ?? 'general',
+          recurrence: action.recurrence ?? null,
+          repeat_until_reply: action.repeat_until_reply ?? undefined,
+          repeat_interval_minutes: action.repeat_interval_minutes ?? undefined,
+          ack_keyword: action.ack_keyword ?? undefined,
+        },
+        ttlMinutes: 60,
+      });
+
+      return (
+        action.clarification_question ??
+        "Could you clarify the date and time for that so I don't schedule it wrong?"
+      );
+    }
+
+    switch (action.intent) {
+      case 'CREATE_REMINDER':
+      case 'CREATE_RECURRING_REMINDER': {
+        if (!action.due_at) {
+          await this.deps.pendingActionRepo.create({
+            userId: user.id,
+            sourceMessageId: messageRecordId,
+            actionType: 'clarification',
+            payload: {
+              intent: action.intent,
+              title: action.title ?? rawText,
+              recurrence: action.recurrence ?? null,
+            },
+          });
+          return `Sure! What time should I remind you about "${action.title ?? 'that'}"?`;
+        }
+
+        const parsedDue = DateTime.fromISO(action.due_at);
+        if (!parsedDue.isValid) {
+          return 'I had trouble reading that exact time. Could you mention the date and time again?';
+        }
+
+        // Guard against silently scheduling a one-time reminder in the past
+        if (
+          action.intent === 'CREATE_REMINDER' &&
+          !action.recurrence &&
+          parsedDue.toMillis() < Date.now() - 2 * 60_000
+        ) {
+          await this.deps.pendingActionRepo.create({
+            userId: user.id,
+            sourceMessageId: messageRecordId,
+            actionType: 'clarification',
+            payload: {
+              intent: action.intent,
+              title: action.title ?? rawText,
+            },
+          });
+          return `That time (${formatFriendlyDateTime(
+            parsedDue.toJSDate(),
+            action.timezone ?? prefs.timezone,
+            language
+          )}) looks like it has already passed. Did you mean a future date or time?`;
+        }
+
+        if (openPending) {
+          await this.deps.pendingActionRepo.resolve(openPending.id);
+        }
+
+        const recurrenceRule: RecurrenceRule | null = action.recurrence
+          ? {
+              freq: action.recurrence.freq,
+              interval: action.recurrence.interval,
+              byWeekday: action.recurrence.byWeekday ?? undefined,
+              byMonthDay: action.recurrence.byMonthDay ?? undefined,
+              until: action.recurrence.until ?? undefined,
+              count: action.recurrence.count ?? undefined,
+              hour: action.recurrence.hour ?? parsedDue.setZone(prefs.timezone).hour,
+              minute: action.recurrence.minute ?? parsedDue.setZone(prefs.timezone).minute,
+            }
+          : null;
+
+        const repeatUntilReply = Boolean(action.repeat_until_reply);
+        const repeatIntervalMinutes = repeatUntilReply
+          ? Math.max(1, Math.min(120, action.repeat_interval_minutes ?? 2))
+          : null;
+        const ackKeyword = repeatUntilReply ? action.ack_keyword?.trim() || null : null;
+
+        const { reminder, conflicts } = await this.deps.reminderService.createReminder({
+          userId: user.id,
+          title: action.title ?? 'Reminder',
+          description: action.description,
+          dueAt: parsedDue.toJSDate(),
+          timezone: action.timezone ?? prefs.timezone,
+          recurrenceRule,
+          priority: action.priority ?? 'normal',
+          advanceMinutes:
+            action.advance_minutes ?? prefs.default_reminder_advance_minutes,
+          sourceMessageId: messageRecordId,
+          repeatUntilReply,
+          repeatIntervalMinutes,
+          ackKeyword,
+        });
+
+        const when = formatFriendlyDateTime(
+          new Date(reminder.due_at),
+          reminder.timezone,
+          language
+        );
+        const recText = recurrenceRule
+          ? ` (${formatRecurrenceSummary(recurrenceRule, language)})`
+          : '';
+        const nagText = repeatUntilReply
+          ? ` — repeating every ${repeatIntervalMinutes} min until you reply${
+              ackKeyword ? ` "${ackKeyword}"` : ''
+            }`
+          : '';
+        const conflictNote = this.deps.proactiveService.buildConflictNote(
+          conflicts,
+          reminder.title,
+          reminder.timezone,
+          language,
+          prefs
+        );
+
+        const baseConfirm = `Done! I'll remind you ${when}${recText}: ${reminder.title}${nagText}`;
+        return conflictNote ? `${baseConfirm}\n${conflictNote}` : baseConfirm;
+      }
+
+      case 'LIST_REMINDERS': {
+        const scope = action.list_scope ?? 'all';
+        const items = await this.deps.reminderRepo.listByScope(
+          user.id,
+          prefs.timezone,
+          scope,
+          15
+        );
+        if (items.length === 0) {
+          return scope === 'today'
+            ? 'You have no pending reminders for today.'
+            : 'You have no pending reminders right now.';
+        }
+        const header =
+          scope === 'today'
+            ? 'Here are your reminders for today:'
+            : scope === 'tomorrow'
+            ? 'Here are your reminders for tomorrow:'
+            : scope === 'overdue'
+            ? 'Here are your overdue reminders:'
+            : 'Here are your upcoming reminders:';
+        const lines = items.map((r: ReminderRecord, i: number) => {
+          const when = formatFriendlyDateTime(new Date(r.due_at), r.timezone, language);
+          return `${i + 1}. ${r.title} — ${when}`;
+        });
+        return `${header}\n${lines.join('\n')}`;
+      }
+
+      case 'SEARCH_REMINDERS': {
+        const items = await this.deps.reminderRepo.search(
+          user.id,
+          action.search_query ?? action.title ?? ''
+        );
+        if (items.length === 0) {
+          return `I couldn't find any reminders matching "${action.search_query ?? action.title}".`;
+        }
+        return items
+          .map(
+            (r, i) =>
+              `${i + 1}. ${r.title} — ${formatFriendlyDateTime(
+                new Date(r.due_at),
+                r.timezone,
+                language
+              )}`
+          )
+          .join('\n');
+      }
+
+      case 'UPDATE_REMINDER': {
+        const targetId = await this.resolveTargetReminderId(user.id, action);
+        if (!targetId) {
+          return "Which reminder should I update? Please mention the task name or time.";
+        }
+        const newDue = action.due_at ? DateTime.fromISO(action.due_at) : null;
+        const updated = await this.deps.reminderService.updateReminder(targetId, user.id, {
+          ...(action.title ? { title: action.title } : {}),
+          ...(newDue && newDue.isValid ? { dueAt: newDue.toJSDate() } : {}),
+        });
+        if (!updated) return "I couldn't find that reminder.";
+        const when = formatFriendlyDateTime(
+          new Date(updated.due_at),
+          updated.timezone,
+          language
+        );
+        return `Updated! "${updated.title}" is now scheduled for ${when}.`;
+      }
+
+      case 'DELETE_REMINDER': {
+        const targetId = await this.resolveTargetReminderId(user.id, action);
+        if (!targetId) {
+          return 'Which reminder should I delete? (You can also say "delete all reminders" or reply with a number.)';
+        }
+        const deleted = await this.deps.reminderService.deleteReminder(targetId, user.id);
+        return deleted
+          ? `Deleted reminder: "${deleted.title}".`
+          : "I couldn't find that reminder.";
+      }
+
+      case 'CLEAR_REMINDERS': {
+        const scope = action.list_scope ?? 'all';
+        const count = await this.deps.reminderService.clearRemindersByScope(
+          user.id,
+          prefs.timezone,
+          scope
+        );
+        if (count === 0) {
+          return scope === 'all'
+            ? 'You have no pending reminders to delete.'
+            : `You have no pending reminders for ${scope}.`;
+        }
+        const label = scope === 'all' ? 'pending' : scope;
+        return `Done! Deleted ${count} ${label} reminder${count === 1 ? '' : 's'}.`;
+      }
+
+      case 'COMPLETE_REMINDER': {
+        const targetId = await this.resolveTargetReminderId(user.id, action);
+        if (!targetId) {
+          return 'Which reminder should I mark as completed?';
+        }
+        const completed = await this.deps.reminderService.completeReminder(targetId, user.id);
+        return completed
+          ? `Nice! Marked "${completed.title}" as completed.`
+          : "I couldn't find that reminder.";
+      }
+
+      case 'SNOOZE_REMINDER': {
+        const targetId = await this.resolveTargetReminderId(user.id, action);
+        if (!targetId) {
+          return 'Which reminder should I snooze?';
+        }
+        const mins = action.snooze_minutes ?? 15;
+        const snoozed = await this.deps.reminderService.snoozeReminder(targetId, user.id, mins);
+        return snoozed
+          ? `Snoozed "${snoozed.title}" for ${mins} minutes.`
+          : "I couldn't find that reminder.";
+      }
+
+      case 'CREATE_NOTE': {
+        const note = await this.deps.notesService.saveNote({
+          userId: user.id,
+          title: action.title ?? 'Note',
+          content: action.description ?? rawText,
+          category: action.note_category ?? 'general',
+          tags: action.note_tags ?? [],
+          sourceMessageId: messageRecordId,
+        });
+        return `Saved to your notes: "${note.title}".`;
+      }
+
+      case 'SEARCH_NOTES': {
+        const notes = await this.deps.notesService.searchNotes(
+          user.id,
+          action.search_query ?? action.title ?? rawText
+        );
+        if (notes.length === 0) {
+          return "I couldn't find any saved notes matching that.";
+        }
+        return notes
+          .slice(0, 5)
+          .map((n, i) => `${i + 1}. *${n.title}*\n${n.content}`)
+          .join('\n\n');
+      }
+
+      case 'LIST_NOTES': {
+        const notes = await this.deps.notesService.listNotes(user.id);
+        if (notes.length === 0) {
+          return "You haven't saved any notes yet.";
+        }
+        return notes
+          .slice(0, 10)
+          .map((n, i) => `${i + 1}. ${n.title} (${n.category})`)
+          .join('\n');
+      }
+
+      case 'DELETE_NOTE': {
+        if (!isValidUuid(action.target_note_id)) {
+          return 'Which note should I delete?';
+        }
+        const ok = await this.deps.notesService.deleteNote(action.target_note_id, user.id);
+        return ok ? 'Note deleted.' : "I couldn't find that note.";
+      }
+
+      case 'CLEAR_NOTES': {
+        const count = await this.deps.notesService.clearAllNotes(user.id);
+        return count > 0
+          ? `Cleared ${count} saved note${count === 1 ? '' : 's'}.`
+          : 'You have no saved notes to clear.';
+      }
+
+      case 'EXPORT_DATA': {
+        const [reminders, notes] = await Promise.all([
+          this.deps.reminderRepo.listByScope(user.id, prefs.timezone, 'all', 100),
+          this.deps.notesService.listNotes(user.id),
+        ]);
+        const summary = [
+          `Your Recordar Data Export:`,
+          `• Timezone: ${prefs.timezone}`,
+          `• Language: ${prefs.preferred_language}`,
+          `• Active Reminders: ${reminders.length}`,
+          `• Saved Notes: ${notes.length}`,
+        ];
+        if (notes.length > 0) {
+          summary.push('\nNotes:\n' + notes.map((n) => `- ${n.title}: ${n.content}`).join('\n'));
+        }
+        return summary.join('\n');
+      }
+
+      case 'UPDATE_PREFERENCE': {
+        if (!action.preference_update) {
+          return 'What setting would you like to update?';
+        }
+        const updated = await this.deps.prefsRepo.update(user.id, action.preference_update);
+        return `Preferences updated! Language: ${updated.preferred_language}, Timezone: ${updated.timezone}, Daily summary: ${updated.daily_summary_enabled ? `on (${updated.daily_summary_time})` : 'off'}, Proactive suggestions: ${updated.proactive_suggestions_enabled ? 'on' : 'off'}.`;
+      }
+
+      case 'UNSUPPORTED_TRIGGER': {
+        if (action.suggested_reply) {
+          return action.suggested_reply;
+        }
+        if (language === 'hi') {
+          return 'मैं लोकेशन या ऐप/मैसेज ट्रिगर ऑटोमैटिकली डिटेक्ट नहीं कर सकता। क्या आप इसके बदले किसी फिक्स्ड टाइम पर रिमाइंडर सेट करना चाहेंगे?';
+        }
+        if (language === 'hinglish') {
+          return 'Main location ya message triggers automatically detect nahi kar sakta. Kya main iske badle kisi fixed time par remind kar doon?';
+        }
+        return "I can't automatically detect location, app, or incoming-message triggers yet. Would you like me to set a reminder for a fixed time instead?";
+      }
+
+      case 'GENERAL_QUESTION':
+      default:
+        return action.suggested_reply ?? "I'm here! Send me a reminder, voice note, or something to save.";
+    }
+  }
+
+  private async tryAcknowledgeActiveNag(
+    user: UserRecord,
+    rawText: string
+  ): Promise<string | null> {
+    if (typeof this.deps.reminderRepo.findActiveNaggingByUser !== 'function') {
+      return null;
+    }
+    const active = await this.deps.reminderRepo.findActiveNaggingByUser(user.id);
+    if (active.length === 0) {
+      return null;
+    }
+
+    const lower = rawText.trim().toLowerCase();
+    const defaultAckPhrases = [
+      'good morning',
+      'gm',
+      'uth gaya',
+      'uth gayi',
+      'utha hu',
+      'awake',
+      'done',
+      'stop',
+      'ok',
+      'okay',
+      'band karo',
+      'bas',
+    ];
+
+    const matched: ReminderRecord[] = [];
+    for (const r of active) {
+      const kw = r.ack_keyword?.trim().toLowerCase();
+      const kwMatch = Boolean(kw && lower.includes(kw));
+      const genericMatch =
+        lower.length <= 32 &&
+        defaultAckPhrases.some((p) => lower === p || lower.startsWith(`${p} `) || lower.endsWith(` ${p}`));
+      if (kwMatch || genericMatch) {
+        matched.push(r);
+      }
+    }
+
+    if (matched.length === 0) {
+      return null;
+    }
+
+    for (const r of matched) {
+      await this.deps.reminderService.completeReminder(r.id, user.id);
+    }
+
+    if (matched.length === 1) {
+      const title = matched[0].title;
+      return lower.includes('morning') || lower === 'gm'
+        ? `Good morning! Stopped repeating reminders for "${title}".`
+        : `Got it! Stopped repeating reminders for "${title}".`;
+    }
+    return `Got it! Stopped ${matched.length} repeating reminders.`;
+  }
+
+  private async resolveTargetReminderId(
+    userId: string,
+    action: ExtractedAction
+  ): Promise<string | null> {
+    if (isValidUuid(action.target_reminder_id)) {
+      return action.target_reminder_id;
+    }
+    if (action.search_query || action.title) {
+      const matches = await this.deps.reminderRepo.search(
+        userId,
+        action.search_query ?? action.title ?? '',
+        1
+      );
+      return matches[0]?.id ?? null;
+    }
+    return null;
+  }
+}
