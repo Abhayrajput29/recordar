@@ -35,6 +35,7 @@ export const intentTypeSchema = z.enum([
   'UPDATE_PREFERENCE',
   'CONFIRM_PENDING',
   'DECLINE_PENDING',
+  'SAVE_DOCUMENT',
   'LIST_DOCUMENTS',
   'SEARCH_DOCUMENTS',
   'DELETE_DOCUMENT',

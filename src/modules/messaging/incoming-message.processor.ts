@@ -177,6 +177,30 @@ export class IncomingMessageProcessor {
           return vaultReply;
         }
 
+        if (!message.caption && this.deps.docVaultService) {
+          await this.deps.pendingActionRepo.create({
+            userId: user.id,
+            sourceMessageId: messageRecordId,
+            actionType: 'clarification',
+            payload: {
+              intent: 'SAVE_DOCUMENT',
+              mediaId: message.mediaId,
+              mimeType: message.mediaMimeType ?? media.mimeType,
+              filename: message.mediaFilename ?? `image-${Date.now()}.jpg`,
+              sourceMessageId: messageRecordId,
+            },
+            ttlMinutes: 60,
+          });
+          const askReply = `Got your image! Reply *"save as <name>"* to store the exact original image in DocVault, or tell me what you'd like to do with it.`;
+          await this.deps.messageRepo.updateProcessingStatus(messageRecordId, 'processed', {
+            extractedText: extractedDocText,
+          });
+          await this.deps.notificationService.sendReply(user, askReply, {
+            replyToMessageId: message.whatsappMessageId,
+          });
+          return askReply;
+        }
+
         if (!contentText) {
           const reply = "I couldn't find readable text in that image. Should I save a note about it if you share a caption?";
           await this.deps.notificationService.sendReply(user, reply, {
@@ -265,6 +289,31 @@ export class IncomingMessageProcessor {
           return vaultReply;
         }
 
+        if (!message.caption && this.deps.docVaultService) {
+          const displayName = message.mediaFilename ?? 'your document';
+          await this.deps.pendingActionRepo.create({
+            userId: user.id,
+            sourceMessageId: messageRecordId,
+            actionType: 'clarification',
+            payload: {
+              intent: 'SAVE_DOCUMENT',
+              mediaId: message.mediaId,
+              mimeType: message.mediaMimeType ?? media.mimeType,
+              filename: message.mediaFilename ?? `document-${Date.now()}.pdf`,
+              sourceMessageId: messageRecordId,
+            },
+            ttlMinutes: 60,
+          });
+          const askReply = `Got *${displayName}*! Reply *"save as <name>"* to store the exact original file in DocVault (no OCR), or tell me what to do with it.`;
+          await this.deps.messageRepo.updateProcessingStatus(messageRecordId, 'processed', {
+            extractedText: extractedDocText,
+          });
+          await this.deps.notificationService.sendReply(user, askReply, {
+            replyToMessageId: message.whatsappMessageId,
+          });
+          return askReply;
+        }
+
         if (!contentText) {
           const reply =
             "I couldn't extract text from that document format yet. Try sending a PDF, text file, or forwarding the key text.";
@@ -314,6 +363,64 @@ export class IncomingMessageProcessor {
           this.deps.notesService.listNotes(user.id),
           this.deps.pendingActionRepo.findOpenByUser(user.id),
         ]);
+
+      // Deterministic fast path: if user just sent a captionless PDF/image and replies "save as <name>" / "save it as a resume"
+      const pendingDocPayload = openPending?.payload as
+        | { intent?: string; mediaId?: string; mimeType?: string; filename?: string; sourceMessageId?: string }
+        | undefined;
+      if (
+        this.deps.docVaultService &&
+        pendingDocPayload?.intent === 'SAVE_DOCUMENT' &&
+        pendingDocPayload.mediaId &&
+        /^\s*(?:please\s+)?(?:save|store|keep|name|rename|upload|call)\b/i.test(contentText)
+      ) {
+        const directTitle = DocVaultExtractor.extractCustomSaveTitle(
+          contentText,
+          pendingDocPayload.filename
+        );
+        const savedReply = await this.executeAction({
+          action: {
+            intent: 'SAVE_DOCUMENT',
+            title: directTitle,
+            description: null,
+            due_at: null,
+            timezone: prefs.timezone,
+            recurrence: null,
+            priority: 'normal',
+            advance_minutes: null,
+            snooze_minutes: null,
+            repeat_until_reply: null,
+            repeat_interval_minutes: null,
+            ack_keyword: null,
+            list_scope: null,
+            search_query: null,
+            target_reminder_id: null,
+            target_note_id: null,
+            note_category: null,
+            note_tags: null,
+            preference_update: null,
+            confidence: 1,
+            needs_clarification: false,
+            clarification_question: null,
+            suggested_reply: null,
+          },
+          user,
+          prefs,
+          language: prefs.preferred_language,
+          messageRecordId,
+          rawText: contentText,
+          isForwarded: message.isForwarded,
+          openPending,
+        });
+        await this.deps.messageRepo.updateProcessingStatus(messageRecordId, 'processed', {
+          transcription: transcriptionText,
+          extractedText: extractedDocText,
+        });
+        await this.deps.notificationService.sendReply(user, savedReply, {
+          replyToMessageId: message.whatsappMessageId,
+        });
+        return savedReply;
+      }
 
       const analysis = await this.deps.aiEngine.analyzeMessage(contentText, {
         nowIso: DateTime.now().setZone(prefs.timezone).toISO() ?? new Date().toISOString(),
@@ -448,7 +555,30 @@ export class IncomingMessageProcessor {
         content?: string;
         category?: string;
         recurrence?: RecurrenceRule | null;
+        mediaId?: string;
+        mimeType?: string;
+        filename?: string;
+        sourceMessageId?: string;
       };
+      if (payload.intent === 'SAVE_DOCUMENT' && payload.mediaId && this.deps.docVaultService) {
+        const downloaded = await this.deps.whatsappClient.downloadMedia(payload.mediaId);
+        const saved = await this.deps.docVaultService.saveDocument({
+          userId: user.id,
+          timezone: prefs.timezone,
+          ocrText: '',
+          caption: `save as ${payload.filename ?? 'Saved Document'}`,
+          filename: payload.filename ?? 'document.pdf',
+          mimeType: downloaded.mimeType || payload.mimeType || 'application/pdf',
+          fileBuffer: downloaded.buffer,
+          whatsappMediaId: payload.mediaId,
+          sourceMessageId: payload.sourceMessageId ?? messageRecordId,
+          skipOcr: true,
+        });
+        return this.deps.docVaultService.formatSavedReply({
+          ...saved,
+          timezone: prefs.timezone,
+        });
+      }
       if (payload.intent === 'CREATE_NOTE') {
         const note = await this.deps.notesService.saveNote({
           userId: user.id,
@@ -823,6 +953,64 @@ export class IncomingMessageProcessor {
         }
         const updated = await this.deps.prefsRepo.update(user.id, action.preference_update);
         return `Preferences updated! Language: ${updated.preferred_language}, Timezone: ${updated.timezone}, Daily summary: ${updated.daily_summary_enabled ? `on (${updated.daily_summary_time})` : 'off'}, Proactive suggestions: ${updated.proactive_suggestions_enabled ? 'on' : 'off'}.`;
+      }
+
+      case 'SAVE_DOCUMENT': {
+        if (!this.deps.docVaultService) {
+          return 'DocVault is not enabled yet.';
+        }
+
+        // Pull mediaId from open pending action first, or fall back to latest inbound file (60m)
+        const pendingPayload = openPending?.payload as
+          | { mediaId?: string; mimeType?: string; filename?: string; sourceMessageId?: string }
+          | undefined;
+        let mediaId = pendingPayload?.mediaId;
+        let mimeType = pendingPayload?.mimeType ?? 'application/pdf';
+        let filename = pendingPayload?.filename ?? null;
+        let sourceMsgId = pendingPayload?.sourceMessageId ?? messageRecordId;
+
+        if (!mediaId && typeof this.deps.messageRepo.findLatestInboundMedia === 'function') {
+          const latest = await this.deps.messageRepo.findLatestInboundMedia(user.id);
+          if (latest?.media_id) {
+            mediaId = latest.media_id;
+            mimeType = latest.media_mime_type ?? (latest.message_type === 'image' ? 'image/jpeg' : 'application/pdf');
+            filename = latest.message_type === 'image' ? `image-${Date.now()}.jpg` : `document-${Date.now()}.pdf`;
+            sourceMsgId = latest.id;
+          }
+        }
+
+        if (!mediaId) {
+          return 'Please send the PDF or image first, then reply *"save as <name>"* (or send it with caption *"save as <name>"*).';
+        }
+
+        const downloaded = await this.deps.whatsappClient.downloadMedia(mediaId);
+        const requestedTitle =
+          action.title?.trim() ||
+          DocVaultExtractor.extractCustomSaveTitle(rawText, filename) ||
+          filename ||
+          'Saved Document';
+
+        const saved = await this.deps.docVaultService.saveDocument({
+          userId: user.id,
+          timezone: prefs.timezone,
+          ocrText: '',
+          caption: `save as ${requestedTitle}`,
+          filename: filename ?? (mimeType.startsWith('image/') ? 'image.jpg' : 'document.pdf'),
+          mimeType: downloaded.mimeType || mimeType,
+          fileBuffer: downloaded.buffer,
+          whatsappMediaId: mediaId,
+          sourceMessageId: sourceMsgId,
+          skipOcr: true,
+        });
+
+        if (openPending) {
+          await this.deps.pendingActionRepo.resolve(openPending.id);
+        }
+
+        return this.deps.docVaultService.formatSavedReply({
+          ...saved,
+          timezone: prefs.timezone,
+        });
       }
 
       case 'LIST_DOCUMENTS':

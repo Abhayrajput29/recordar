@@ -105,22 +105,48 @@ export class DocVaultRepository {
       return this.listByUser(userId, limit);
     }
 
+    // Tokenize multi-word queries ("Abhay Singh resume") so partial matches on
+    // title/filename/doc_type/issuer/summary still hit accurately!
+    const tokens = cleaned
+      .toLowerCase()
+      .split(/\s+/)
+      .map((t) => t.replace(/[^a-z0-9\u0900-\u097f]/gi, ''))
+      .filter((t) => t.length >= 2)
+      .slice(0, 6);
+
+    const patterns = tokens.length > 0 ? tokens.map((t) => `%${t}%`) : [`%${cleaned}%`];
+
     const res = await query<Record<string, unknown>>(
       `SELECT ${META_COLUMNS},
-         ts_rank(search_vector, plainto_tsquery('simple', $2)) AS rank
+         ts_rank(search_vector, plainto_tsquery('simple', $2)) AS fts_rank,
+         (
+           SELECT count(*)::int FROM unnest($3::text[]) AS p
+           WHERE
+             title ILIKE p
+             OR COALESCE(filename, '') ILIKE p
+             OR doc_type ILIKE p
+             OR COALESCE(issuer, '') ILIKE p
+             OR COALESCE(summary, '') ILIKE p
+             OR COALESCE(extracted_text, '') ILIKE p
+         ) AS token_hits
        FROM public.documents
        WHERE user_id = $1
          AND (
            search_vector @@ plainto_tsquery('simple', $2)
-           OR title ILIKE $3
-           OR doc_type ILIKE $3
-           OR COALESCE(issuer, '') ILIKE $3
-           OR COALESCE(summary, '') ILIKE $3
-           OR COALESCE(extracted_text, '') ILIKE $3
+           OR EXISTS (
+             SELECT 1 FROM unnest($3::text[]) AS p
+             WHERE
+               title ILIKE p
+               OR COALESCE(filename, '') ILIKE p
+               OR doc_type ILIKE p
+               OR COALESCE(issuer, '') ILIKE p
+               OR COALESCE(summary, '') ILIKE p
+               OR COALESCE(extracted_text, '') ILIKE p
+           )
          )
-       ORDER BY rank DESC, created_at DESC
+       ORDER BY token_hits DESC, fts_rank DESC, created_at DESC
        LIMIT $4`,
-      [userId, cleaned, `%${cleaned}%`, limit]
+      [userId, cleaned, patterns, limit]
     );
     return res.rows.map(mapRow);
   }

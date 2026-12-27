@@ -295,4 +295,185 @@ describe('End-to-end conversation flows', () => {
     expect(h.createdReminders).toHaveLength(0);
     expect(h.getOpenPending()?.action_type).toBe('forwarded_confirm');
   });
+
+  it('saves a captionless PDF verbatim on follow-up "Save it as a resume" and sends it back on search', async () => {
+    const rawPdf = Buffer.from('%PDF-1.4 Abhay resume bytes');
+    const savedDocs: Array<{
+      id: string;
+      title: string;
+      filename: string;
+      mime_type: string;
+      size_bytes: number;
+      doc_type: string;
+      expiry_date: string | null;
+      issuer: string | null;
+      document_number_masked: string | null;
+      file_data: Buffer;
+    }> = [];
+
+    const saveDocument = vi.fn().mockImplementation(async (input) => {
+      const title = input.caption.replace(/^save as\s+/i, '');
+      const doc = {
+        id: 'doc-resume-1',
+        title,
+        filename: `${title}.pdf`,
+        mime_type: input.mimeType,
+        size_bytes: input.fileBuffer.byteLength,
+        doc_type: 'other',
+        expiry_date: null,
+        issuer: null,
+        document_number_masked: null,
+        file_data: input.fileBuffer,
+      };
+      savedDocs.push(doc);
+      return {
+        document: doc,
+        scheduledAlertDays: [],
+        fileUrl: 'https://example.com/vault/files/doc-resume-1',
+        vaultUrl: 'https://example.com/vault',
+      };
+    });
+
+    const uploadMedia = vi.fn().mockResolvedValue('uploaded-media-99');
+    const sendDocument = vi.fn().mockResolvedValue('wamid.doc-reply');
+    let openPending: { id: string; action_type: 'clarification' | 'forwarded_confirm'; payload: Record<string, unknown> } | null = null;
+
+    const user: UserRecord = {
+      id: 'user-1',
+      whatsapp_user_id: '919876543210',
+      display_name: 'Abhay',
+      timezone: 'Asia/Kolkata',
+      preferred_language: 'en',
+      last_inbound_at: new Date(),
+      created_at: new Date(),
+      updated_at: new Date(),
+    };
+
+    const processor = new IncomingMessageProcessor({
+      userRepo: { findById: vi.fn().mockResolvedValue(user) } as never,
+      prefsRepo: {
+        getOrCreate: vi.fn().mockResolvedValue({
+          timezone: 'Asia/Kolkata',
+          preferred_language: 'en',
+          default_reminder_advance_minutes: 0,
+          proactive_suggestions_enabled: true,
+        }),
+        update: vi.fn(),
+      } as never,
+      messageRepo: {
+        updateProcessingStatus: vi.fn().mockResolvedValue(undefined),
+        findRecentByUser: vi.fn().mockResolvedValue([]),
+        findLatestInboundMedia: vi.fn().mockResolvedValue(null),
+      } as never,
+      pendingActionRepo: {
+        findOpenByUser: vi.fn().mockImplementation(async () => openPending),
+        create: vi.fn().mockImplementation(async (p) => {
+          openPending = { id: 'pending-doc-1', action_type: p.actionType, payload: p.payload };
+          return openPending;
+        }),
+        resolve: vi.fn().mockImplementation(async () => {
+          openPending = null;
+        }),
+      } as never,
+      reminderRepo: {
+        listByScope: vi.fn().mockResolvedValue([]),
+        search: vi.fn().mockResolvedValue([]),
+      } as never,
+      reminderService: {} as never,
+      notesService: { listNotes: vi.fn().mockResolvedValue([]) } as never,
+      proactiveService: { buildConflictNote: vi.fn().mockReturnValue(null) } as never,
+      aiEngine: {
+        analyzeMessage: vi.fn().mockResolvedValue({
+          language: 'en',
+          overall_confidence: 0.96,
+          assistant_reply: null,
+          actions: [
+            makeBaseAction({
+              intent: 'SEARCH_DOCUMENTS',
+              search_query: 'Abhay Singh resume',
+            }),
+          ],
+        }),
+      },
+      transcriptionService: {} as never,
+      mediaExtractionService: {
+        extractTextFromImage: vi.fn(),
+        extractTextFromDocument: vi.fn().mockResolvedValue(''),
+      } as never,
+      docVaultService: {
+        saveDocument,
+        formatSavedReply: vi.fn().mockImplementation(({ document }) => `Saved "${document.title}" verbatim`),
+        searchDocuments: vi.fn().mockImplementation(async (_uid, q: string) =>
+          savedDocs.filter((d) => q.toLowerCase().includes(d.title.toLowerCase()))
+        ),
+        getFileForUser: vi.fn().mockImplementation(async (id: string) => savedDocs.find((d) => d.id === id) ?? null),
+        buildFileUrl: vi.fn().mockReturnValue('https://example.com/vault/files/doc-resume-1'),
+        buildVaultUrl: vi.fn().mockReturnValue('https://example.com/vault'),
+      } as never,
+      whatsappClient: {
+        markAsRead: vi.fn().mockResolvedValue(undefined),
+        downloadMedia: vi.fn().mockResolvedValue({
+          buffer: rawPdf,
+          mimeType: 'application/pdf',
+          sizeBytes: rawPdf.byteLength,
+        }),
+        uploadMedia,
+        sendDocument,
+        sendImage: vi.fn(),
+      } as never,
+      notificationService: {
+        sendReply: vi.fn().mockResolvedValue('wamid.reply'),
+      } as never,
+    });
+
+    // Turn 1: captionless PDF
+    const r1 = await processor.process({
+      messageRecordId: 'msg-pdf-1',
+      userId: 'user-1',
+      message: makeInbound({
+        type: 'document',
+        mediaId: 'meta-media-pdf-1',
+        mediaMimeType: 'application/pdf',
+        mediaFilename: 'Abhay_Singh_Resume.pdf',
+        caption: null,
+      }),
+    });
+    expect(r1).toContain('save as <name>');
+    expect(openPending?.payload).toMatchObject({
+      intent: 'SAVE_DOCUMENT',
+      mediaId: 'meta-media-pdf-1',
+    });
+
+    // Turn 2: follow-up "Save it as a resume"
+    const r2 = await processor.process({
+      messageRecordId: 'msg-pdf-2',
+      userId: 'user-1',
+      message: makeInbound({ text: 'Save it as a resume' }),
+    });
+    expect(saveDocument).toHaveBeenCalledWith(
+      expect.objectContaining({
+        skipOcr: true,
+        caption: 'save as resume',
+        fileBuffer: rawPdf,
+        whatsappMediaId: 'meta-media-pdf-1',
+      })
+    );
+    expect(openPending).toBeNull();
+    expect(r2).toContain('Saved "resume" verbatim');
+
+    // Turn 3: ask for "Send me abhay Singh resume"
+    const r3 = await processor.process({
+      messageRecordId: 'msg-pdf-3',
+      userId: 'user-1',
+      message: makeInbound({ text: 'Send me abhay Singh resume' }),
+    });
+    expect(uploadMedia).toHaveBeenCalledWith(rawPdf, 'application/pdf', 'resume.pdf');
+    expect(sendDocument).toHaveBeenCalledWith(
+      '919876543210',
+      'uploaded-media-99',
+      'resume.pdf',
+      expect.any(Object)
+    );
+    expect(r3).toContain('Sent above as the original file');
+  });
 });

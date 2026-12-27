@@ -136,4 +136,23 @@ export class MessageRepository {
     );
     return res.rows[0] ?? null;
   }
+
+  /**
+   * Returns the most recent inbound document/image with a Meta media_id (within 60 minutes)
+   * so follow-up messages like "Save it as a resume" can grab the exact original file.
+   */
+  async findLatestInboundMedia(userId: string): Promise<MessageRecord | null> {
+    const res = await query<MessageRecord>(
+      `SELECT * FROM messages
+       WHERE user_id = $1
+         AND direction = 'inbound'
+         AND message_type IN ('document', 'image')
+         AND media_id IS NOT NULL
+         AND created_at > NOW() - INTERVAL '60 minutes'
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [userId]
+    );
+    return res.rows[0] ?? null;
+  }
 }

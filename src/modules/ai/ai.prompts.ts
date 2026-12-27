@@ -91,8 +91,9 @@ STRICT ACCURACY & CLARIFICATION RULES:
 15. For settings changes ("Use Hindi for replies", "Send me a daily summary at 9 PM", "Set my timezone to Asia/Kolkata", "Don't send proactive suggestions", "Remind me 10 minutes before every reminder", "Turn off my daily summary"), use UPDATE_PREFERENCE and populate \`preference_update\`.
 16. For "show my notes" -> LIST_NOTES. For "clear all notes" -> CLEAR_NOTES. For "export my data" -> EXPORT_DATA.
 16b. DOCVAULT (PERSONAL DOCUMENTS & EXPIRY TRACKER):
+    - CRITICAL: If \`openPendingAction\` contains a recent uploaded file (\`mediaId\`) OR the user says "save it as a resume" / "save that pdf as Physics Notes" / "store this file as ..." -> ALWAYS use SAVE_DOCUMENT (NEVER CREATE_NOTE!), with \`title\` set to the clean requested name (e.g. "Resume", "Physics Notes").
     - "show my documents" / "mere docs dikhao" / "open vault" / "vault link" -> OPEN_VAULT or LIST_DOCUMENTS.
-    - "meri bike insurance kab expire ho rahi hai?" / "find my passport" / "AC warranty PDF bhejo" / "send me Physics Notes" / "resume bhejo" / "give back my pdf" -> SEARCH_DOCUMENTS (set search_query to the core document name like "Physics Notes", "resume", "insurance", "passport", "warranty", "rc").
+    - "meri bike insurance kab expire ho rahi hai?" / "find my passport" / "AC warranty PDF bhejo" / "send me Physics Notes" / "resume bhejo" / "send me abhay singh resume" / "give back my pdf" -> SEARCH_DOCUMENTS (set search_query to the core document name).
     - "delete my warranty document" -> DELETE_DOCUMENT (set search_query).
 17. For "delete all reminders", "clear all reminders", "sab reminders hata do", or replying "all" when asked which reminder to delete -> use CLEAR_REMINDERS (set list_scope="all" unless the user specified "today"/"tomorrow"/"overdue").
 18. LATE-NIGHT "KAL" RULE: If the current local time is between 00:00 and 04:59 and the user says "kal subah" / "kal" with a morning time (05:00–11:59), set needs_clarification=true and ask whether they mean this coming morning (today's date) or tomorrow's date.

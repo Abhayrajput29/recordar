@@ -127,11 +127,14 @@ describe('DocVault', () => {
 
   it('skips OCR and saves exact custom-named PDF verbatim when user says save as / raw / no ocr', async () => {
     expect(DocVaultExtractor.shouldSkipOcr('save as Physics Notes')).toBe(true);
+    expect(DocVaultExtractor.shouldSkipOcr('save it as a resume')).toBe(true);
     expect(DocVaultExtractor.shouldSkipOcr('save this pdf raw no ocr')).toBe(true);
     expect(DocVaultExtractor.shouldSkipOcr('keep as it is Resume 2026')).toBe(true);
     expect(DocVaultExtractor.shouldSkipOcr('save bike insurance')).toBe(false);
 
     expect(DocVaultExtractor.extractCustomSaveTitle('save as Physics Notes', 'scan.pdf')).toBe('Physics Notes');
+    expect(DocVaultExtractor.extractCustomSaveTitle('Save it as a resume', 'Abhay_Singh_Resume.pdf')).toBe('resume');
+    expect(DocVaultExtractor.extractCustomSaveTitle('save that pdf as Abhay Singh Resume', 'doc.pdf')).toBe('Abhay Singh Resume');
     expect(DocVaultExtractor.extractCustomSaveTitle('save raw no ocr Resume 2026', 'doc.pdf')).toBe('Resume 2026');
 
     const extractSpy = vi.fn();

@@ -81,14 +81,14 @@ export class DocVaultExtractor {
    */
   static shouldSkipOcr(caption: string | null | undefined): boolean {
     if (!caption) return false;
-    return /\b(no\s*ocr|without\s*ocr|skip\s*ocr|raw|as\s*it\s*is|as\s*is|exact\s*file|save\s+as|store\s+as|keep\s+as|save\s+file)\b/i.test(
+    return /\b(no\s*ocr|without\s*ocr|skip\s*ocr|raw|as\s*it\s*is|as\s*is|exact\s*file|save\s+(?:(?:it|this|that)\s+)?(?:pdf\s+|doc\s+|document\s+|file\s+|image\s+|photo\s+)?as|store\s+(?:(?:it|this|that)\s+)?as|keep\s+(?:(?:it|this|that)\s+)?as|name\s+it|save\s+file)\b/i.test(
       caption
     );
   }
 
   /**
    * Extracts a clean custom title when the user writes e.g. "save as Physics Notes",
-   * "store this as Resume 2026", or "save raw College ID".
+   * "Save it as a resume", "store this as Resume 2026", or "save raw College ID".
    */
   static extractCustomSaveTitle(
     caption: string | null | undefined,
@@ -97,7 +97,7 @@ export class DocVaultExtractor {
     if (!caption) return fallbackFilename ?? null;
     const cleaned = caption
       .replace(/\b(no\s*ocr|without\s*ocr|skip\s*ocr|as\s*it\s*is|as\s*is|exact\s*file|raw|to\s+vault|in\s+vault|in\s+docvault)\b/gi, '')
-      .replace(/^\s*(please\s+)?(save|store|keep|upload|add)\s+(this\s+)?(file\s+|pdf\s+|doc\s+|document\s+|image\s+|photo\s+)?(as\s+|named\s+|called\s+)?/i, '')
+      .replace(/^\s*(please\s+)?(save|store|keep|upload|add|name|rename|call)\s+(?:(it|this|that)\s+)?(?:(file|pdf|doc|document|image|photo)\s+)?(?:(as|named|called)\s+)?(?:(a|an|the)\s+)?/i, '')
       .replace(/^[:\-–—\s]+|[:\-–—\s]+$/g, '')
       .replace(/\s+/g, ' ')
       .trim();
