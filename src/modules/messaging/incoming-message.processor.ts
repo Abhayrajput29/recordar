@@ -112,6 +112,35 @@ export class IncomingMessageProcessor {
       } else if (message.type === 'image' && message.mediaId) {
         sourceKind = 'image_ocr';
         const media = await this.deps.whatsappClient.downloadMedia(message.mediaId);
+        const skipOcr =
+          Boolean(this.deps.docVaultService) &&
+          DocVaultExtractor.shouldSkipOcr(message.caption);
+
+        // Save exact raw image verbatim WITHOUT running OCR when user asks ("save as ...", "raw", "no ocr", "as it is")
+        if (this.deps.docVaultService && skipOcr) {
+          const saved = await this.deps.docVaultService.saveDocument({
+            userId: user.id,
+            timezone: user.timezone,
+            ocrText: '',
+            caption: message.caption,
+            filename: message.mediaFilename ?? `image-${Date.now()}.jpg`,
+            mimeType: message.mediaMimeType ?? media.mimeType,
+            fileBuffer: media.buffer,
+            whatsappMediaId: message.mediaId,
+            sourceMessageId: messageRecordId,
+            skipOcr: true,
+          });
+          const vaultReply = this.deps.docVaultService.formatSavedReply({
+            ...saved,
+            timezone: user.timezone,
+          });
+          await this.deps.messageRepo.updateProcessingStatus(messageRecordId, 'processed');
+          await this.deps.notificationService.sendReply(user, vaultReply, {
+            replyToMessageId: message.whatsappMessageId,
+          });
+          return vaultReply;
+        }
+
         const ocr = await this.deps.mediaExtractionService.extractTextFromImage(
           media.buffer,
           message.mediaMimeType ?? media.mimeType
@@ -159,20 +188,58 @@ export class IncomingMessageProcessor {
       } else if (message.type === 'document' && message.mediaId) {
         sourceKind = 'document_ocr';
         const media = await this.deps.whatsappClient.downloadMedia(message.mediaId);
-        const parsed = await this.deps.mediaExtractionService.extractTextFromDocument(
-          media.buffer,
-          message.mediaMimeType ?? media.mimeType,
-          message.mediaFilename
-        );
-        extractedDocText = parsed;
+        const skipOcr =
+          Boolean(this.deps.docVaultService) &&
+          DocVaultExtractor.shouldSkipOcr(message.caption);
+
+        // Save exact raw file verbatim (PDF, DOCX, XLSX, etc.) WITHOUT running OCR/text parsing
+        if (this.deps.docVaultService && skipOcr) {
+          const saved = await this.deps.docVaultService.saveDocument({
+            userId: user.id,
+            timezone: user.timezone,
+            ocrText: '',
+            caption: message.caption,
+            filename: message.mediaFilename ?? `document-${Date.now()}.pdf`,
+            mimeType: message.mediaMimeType ?? media.mimeType,
+            fileBuffer: media.buffer,
+            whatsappMediaId: message.mediaId,
+            sourceMessageId: messageRecordId,
+            skipOcr: true,
+          });
+          const vaultReply = this.deps.docVaultService.formatSavedReply({
+            ...saved,
+            timezone: user.timezone,
+          });
+          await this.deps.messageRepo.updateProcessingStatus(messageRecordId, 'processed');
+          await this.deps.notificationService.sendReply(user, vaultReply, {
+            replyToMessageId: message.whatsappMessageId,
+          });
+          return vaultReply;
+        }
+
+        const wantsSave =
+          Boolean(this.deps.docVaultService) &&
+          (DocVaultExtractor.hasExplicitSaveKeyword(message.caption) ||
+            DocVaultExtractor.hasExplicitSaveKeyword(message.mediaFilename));
+
+        let parsed = '';
+        try {
+          parsed = await this.deps.mediaExtractionService.extractTextFromDocument(
+            media.buffer,
+            message.mediaMimeType ?? media.mimeType,
+            message.mediaFilename
+          );
+        } catch (err) {
+          // If user asked to save the file, preserve raw bytes verbatim even when text extraction fails
+          if (!wantsSave) throw err;
+          logger.warn({ err, filename: message.mediaFilename }, 'Saving raw document after text extraction failed');
+        }
+
+        extractedDocText = parsed || undefined;
         contentText = [message.caption, parsed].filter(Boolean).join('\n').trim();
 
         // Auto-save PDF/documents to DocVault when caption asks or filename looks like a document
-        if (
-          this.deps.docVaultService &&
-          (DocVaultExtractor.hasExplicitSaveKeyword(message.caption) ||
-            DocVaultExtractor.hasExplicitSaveKeyword(message.mediaFilename))
-        ) {
+        if (this.deps.docVaultService && wantsSave) {
           const saved = await this.deps.docVaultService.saveDocument({
             userId: user.id,
             timezone: user.timezone,
@@ -183,6 +250,7 @@ export class IncomingMessageProcessor {
             fileBuffer: media.buffer,
             whatsappMediaId: message.mediaId,
             sourceMessageId: messageRecordId,
+            skipOcr: !parsed.trim(),
           });
           const vaultReply = this.deps.docVaultService.formatSavedReply({
             ...saved,
@@ -783,13 +851,43 @@ export class IncomingMessageProcessor {
         if (docs.length === 0) {
           return `I couldn't find any saved document matching "${q}".`;
         }
-        const lines = docs.slice(0, 3).map((d) => {
+
+        // Send the actual original file (PDF/image/etc.) right inside WhatsApp for the top match!
+        const top = docs[0];
+        let sentNativeFile = false;
+        if (top.size_bytes > 0) {
+          try {
+            const fileRec = await this.deps.docVaultService.getFileForUser(top.id, user.id);
+            if (fileRec?.file_data) {
+              const filename = fileRec.filename || `${top.title.replace(/[^a-zA-Z0-9._ -]/g, '').trim() || 'document'}`;
+              const mediaId = await this.deps.whatsappClient.uploadMedia(
+                fileRec.file_data,
+                fileRec.mime_type,
+                filename
+              );
+              const caption = `${docTypeEmoji(top.doc_type)} ${top.title}${
+                top.expiry_date ? ` (Expiry: ${top.expiry_date})` : ''
+              }`;
+              if (fileRec.mime_type.startsWith('image/')) {
+                await this.deps.whatsappClient.sendImage(user.whatsapp_user_id, mediaId, { caption });
+              } else {
+                await this.deps.whatsappClient.sendDocument(user.whatsapp_user_id, mediaId, filename, { caption });
+              }
+              sentNativeFile = true;
+            }
+          } catch (err) {
+            logger.warn({ err, docId: top.id }, 'Failed to send native WhatsApp file; falling back to signed link');
+          }
+        }
+
+        const lines = docs.slice(0, 3).map((d, idx) => {
           const st = getExpiryStatus(d.expiry_date, prefs.timezone);
           const link =
             d.size_bytes > 0
               ? `\nDownload (15m link): ${this.deps.docVaultService!.buildFileUrl(user.id, d.id)}`
               : '';
-          return `${docTypeEmoji(d.doc_type)} *${d.title}*\n${d.doc_type}${d.issuer ? ` • ${d.issuer}` : ''}${d.document_number_masked ? ` • No: ${d.document_number_masked}` : ''}${d.expiry_date ? `\nExpiry: *${d.expiry_date}* (${st.label})` : ''}${link}`;
+          const sentNote = idx === 0 && sentNativeFile ? '\n_(Sent above as the original file)_' : '';
+          return `${docTypeEmoji(d.doc_type)} *${d.title}*\n${d.doc_type}${d.issuer ? ` • ${d.issuer}` : ''}${d.document_number_masked ? ` • No: ${d.document_number_masked}` : ''}${d.expiry_date ? `\nExpiry: *${d.expiry_date}* (${st.label})` : ''}${sentNote}${link}`;
         });
         return lines.join('\n\n');
       }

@@ -47,17 +47,50 @@ export class DocVaultService {
     fileBuffer?: Buffer | null;
     whatsappMediaId?: string | null;
     sourceMessageId?: string | null;
+    skipOcr?: boolean;
   }): Promise<{
     document: DocumentRecord;
     scheduledAlertDays: number[];
     fileUrl: string | null;
     vaultUrl: string;
   }> {
-    const meta = await this.extractor.extractMetadata({
-      ocrText: params.ocrText,
-      caption: params.caption,
-      filename: params.filename,
-    });
+    const customTitle = DocVaultExtractor.extractCustomSaveTitle(
+      params.caption,
+      params.filename
+    );
+
+    const meta = params.skipOcr
+      ? {
+          is_saveable_document: true,
+          title: customTitle || params.filename || 'Saved File',
+          doc_type: 'other' as const,
+          issuer: null,
+          document_number: null,
+          issue_date: null,
+          expiry_date: null,
+          summary: null,
+          key_facts: {},
+        }
+      : await this.extractor.extractMetadata({
+          ocrText: params.ocrText,
+          caption: params.caption,
+          filename: params.filename,
+        });
+
+    // Preserve user's exact custom name if they wrote "save as <name>"
+    const finalTitle = customTitle && /\b(save|store|keep)\s+.*\b(as|named|called)\b/i.test(params.caption ?? '')
+      ? customTitle
+      : meta.title;
+
+    // Derive a clean download filename keeping the original extension
+    let finalFilename = params.filename ?? null;
+    if (finalTitle && params.filename && params.filename.includes('.') && params.skipOcr) {
+      const ext = params.filename.slice(params.filename.lastIndexOf('.'));
+      const safeStem = finalTitle.replace(/[^a-zA-Z0-9._ -]/g, '').trim().slice(0, 80);
+      if (safeStem && !safeStem.toLowerCase().endsWith(ext.toLowerCase())) {
+        finalFilename = `${safeStem}${ext}`;
+      }
+    }
 
     const canStoreBinary =
       params.fileBuffer &&
@@ -66,16 +99,16 @@ export class DocVaultService {
 
     const doc = await this.repo.create({
       userId: params.userId,
-      title: meta.title,
+      title: finalTitle,
       docType: meta.doc_type,
       issuer: meta.issuer,
       documentNumberMasked: maskDocumentNumber(meta.document_number),
       issueDate: meta.issue_date,
       expiryDate: meta.expiry_date,
       keyFacts: meta.key_facts,
-      extractedText: params.ocrText.slice(0, 4000) || null,
+      extractedText: params.skipOcr ? null : params.ocrText.slice(0, 4000) || null,
       summary: meta.summary,
-      filename: params.filename ?? null,
+      filename: finalFilename,
       mimeType: params.mimeType,
       sizeBytes: canStoreBinary ? params.fileBuffer!.byteLength : 0,
       whatsappMediaId: params.whatsappMediaId ?? null,

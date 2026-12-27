@@ -223,6 +223,84 @@ export class WhatsAppClient {
     return this.postMessage(payload);
   }
 
+  async uploadMedia(
+    buffer: Buffer,
+    mimeType: string,
+    filename: string
+  ): Promise<string> {
+    const { phoneNumberId, accessToken } = this.assertConfigured();
+    const url = `${this.graphBaseUrl}/${phoneNumberId}/media`;
+
+    const form = new FormData();
+    form.append('messaging_product', 'whatsapp');
+    form.append('type', mimeType);
+    const blob = new Blob([new Uint8Array(buffer)], { type: mimeType });
+    form.append('file', blob, filename);
+
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(this.timeoutMs),
+      body: form,
+    });
+
+    const data = (await response.json().catch(() => ({}))) as {
+      id?: string;
+      error?: { message?: string; code?: number };
+    };
+
+    if (!response.ok || !data.id) {
+      throw new ExternalServiceError(
+        'WhatsAppMedia',
+        data.error?.message ?? `Failed to upload media (HTTP ${response.status})`,
+        { status: response.status, code: data.error?.code },
+        response.status === 429 || response.status >= 500
+      );
+    }
+
+    return data.id;
+  }
+
+  async sendDocument(
+    to: string,
+    mediaId: string,
+    filename: string,
+    options?: { caption?: string; replyToMessageId?: string }
+  ): Promise<WhatsAppSendResult> {
+    const payload: Record<string, unknown> = {
+      to,
+      type: 'document',
+      document: {
+        id: mediaId,
+        filename: filename.slice(0, 240),
+        ...(options?.caption ? { caption: options.caption.slice(0, 1024) } : {}),
+      },
+    };
+    if (options?.replyToMessageId) {
+      payload.context = { message_id: options.replyToMessageId };
+    }
+    return this.postMessage(payload);
+  }
+
+  async sendImage(
+    to: string,
+    mediaId: string,
+    options?: { caption?: string; replyToMessageId?: string }
+  ): Promise<WhatsAppSendResult> {
+    const payload: Record<string, unknown> = {
+      to,
+      type: 'image',
+      image: {
+        id: mediaId,
+        ...(options?.caption ? { caption: options.caption.slice(0, 1024) } : {}),
+      },
+    };
+    if (options?.replyToMessageId) {
+      payload.context = { message_id: options.replyToMessageId };
+    }
+    return this.postMessage(payload);
+  }
+
   async markAsRead(whatsappMessageId: string): Promise<void> {
     try {
       const { phoneNumberId, accessToken } = this.assertConfigured();

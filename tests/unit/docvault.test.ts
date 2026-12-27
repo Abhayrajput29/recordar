@@ -124,4 +124,51 @@ describe('DocVault', () => {
     await service.deleteDocument('doc-1', 'u1');
     expect(deletedReminders).toEqual(['rem-1', 'rem-2', 'rem-3']);
   });
+
+  it('skips OCR and saves exact custom-named PDF verbatim when user says save as / raw / no ocr', async () => {
+    expect(DocVaultExtractor.shouldSkipOcr('save as Physics Notes')).toBe(true);
+    expect(DocVaultExtractor.shouldSkipOcr('save this pdf raw no ocr')).toBe(true);
+    expect(DocVaultExtractor.shouldSkipOcr('keep as it is Resume 2026')).toBe(true);
+    expect(DocVaultExtractor.shouldSkipOcr('save bike insurance')).toBe(false);
+
+    expect(DocVaultExtractor.extractCustomSaveTitle('save as Physics Notes', 'scan.pdf')).toBe('Physics Notes');
+    expect(DocVaultExtractor.extractCustomSaveTitle('save raw no ocr Resume 2026', 'doc.pdf')).toBe('Resume 2026');
+
+    const extractSpy = vi.fn();
+    let createdPayload: Record<string, unknown> = {};
+    const service = new DocVaultService(
+      {
+        create: vi.fn().mockImplementation(async (input) => {
+          createdPayload = input;
+          return {
+            id: 'doc-raw',
+            ...input,
+            created_at: new Date(),
+            updated_at: new Date(),
+          };
+        }),
+        setExpiryReminderIds: vi.fn(),
+      } as never,
+      { extractMetadata: extractSpy } as never,
+      { createReminder: vi.fn(), deleteReminder: vi.fn() } as never
+    );
+
+    const rawPdf = Buffer.from('%PDF-1.4 verbatim bytes');
+    const saved = await service.saveDocument({
+      userId: 'u1',
+      timezone: 'Asia/Kolkata',
+      ocrText: '',
+      caption: 'save as Physics Notes',
+      filename: 'IMG_001.pdf',
+      mimeType: 'application/pdf',
+      fileBuffer: rawPdf,
+      skipOcr: true,
+    });
+
+    expect(extractSpy).not.toHaveBeenCalled();
+    expect(saved.document.title).toBe('Physics Notes');
+    expect(saved.document.filename).toBe('Physics Notes.pdf');
+    expect(createdPayload.fileData).toEqual(rawPdf);
+    expect(createdPayload.extractedText).toBeNull();
+  });
 });

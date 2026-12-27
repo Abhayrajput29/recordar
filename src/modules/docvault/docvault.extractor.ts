@@ -71,9 +71,41 @@ export class DocVaultExtractor {
    */
   static hasExplicitSaveKeyword(caption: string | null | undefined): boolean {
     if (!caption) return false;
-    return /\b(save|vault|docvault|store|keep|document|doc|insurance|rc|passport|license|licence|warranty|prescription|receipt|ticket|certificate|id card|aadhar|aadhaar|pan)\b/i.test(
+    return /\b(save|vault|docvault|store|keep|document|doc|file|raw|no\s*ocr|as\s*it\s*is|as\s*is|insurance|rc|passport|license|licence|warranty|prescription|receipt|ticket|certificate|id card|aadhar|aadhaar|pan)\b/i.test(
       caption
     );
+  }
+
+  /**
+   * Detects when the user wants the exact raw file stored AS-IS without running OCR/AI extraction.
+   */
+  static shouldSkipOcr(caption: string | null | undefined): boolean {
+    if (!caption) return false;
+    return /\b(no\s*ocr|without\s*ocr|skip\s*ocr|raw|as\s*it\s*is|as\s*is|exact\s*file|save\s+as|store\s+as|keep\s+as|save\s+file)\b/i.test(
+      caption
+    );
+  }
+
+  /**
+   * Extracts a clean custom title when the user writes e.g. "save as Physics Notes",
+   * "store this as Resume 2026", or "save raw College ID".
+   */
+  static extractCustomSaveTitle(
+    caption: string | null | undefined,
+    fallbackFilename?: string | null
+  ): string | null {
+    if (!caption) return fallbackFilename ?? null;
+    const cleaned = caption
+      .replace(/\b(no\s*ocr|without\s*ocr|skip\s*ocr|as\s*it\s*is|as\s*is|exact\s*file|raw|to\s+vault|in\s+vault|in\s+docvault)\b/gi, '')
+      .replace(/^\s*(please\s+)?(save|store|keep|upload|add)\s+(this\s+)?(file\s+|pdf\s+|doc\s+|document\s+|image\s+|photo\s+)?(as\s+|named\s+|called\s+)?/i, '')
+      .replace(/^[:\-–—\s]+|[:\-–—\s]+$/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (cleaned.length >= 2) {
+      return cleaned.slice(0, 100);
+    }
+    return fallbackFilename ?? null;
   }
 
   async extractMetadata(params: {
