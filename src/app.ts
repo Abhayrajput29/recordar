@@ -24,6 +24,10 @@ import { MediaExtractionService } from './modules/transcription/media-extraction
 import { WhatsAppClient } from './modules/whatsapp/whatsapp.client';
 import { NotificationService } from './modules/notifications/notification.service';
 import { IncomingMessageProcessor } from './modules/messaging/incoming-message.processor';
+import { DocVaultRepository } from './modules/docvault/docvault.repository';
+import { DocVaultExtractor } from './modules/docvault/docvault.extractor';
+import { DocVaultService } from './modules/docvault/docvault.service';
+import { registerDocVaultRoutes } from './modules/docvault/docvault.routes';
 
 export interface AppContainer {
   app: FastifyInstance;
@@ -40,6 +44,7 @@ export interface AppContainer {
   proactiveService: ProactiveService;
   notificationService: NotificationService;
   incomingProcessor: IncomingMessageProcessor;
+  docVaultService: DocVaultService;
 }
 
 export async function buildApp(): Promise<AppContainer> {
@@ -89,6 +94,14 @@ export async function buildApp(): Promise<AppContainer> {
     messageRepo
   );
 
+  const docVaultRepo = new DocVaultRepository();
+  const docVaultExtractor = new DocVaultExtractor();
+  const docVaultService = new DocVaultService(
+    docVaultRepo,
+    docVaultExtractor,
+    reminderService
+  );
+
   const incomingProcessor = new IncomingMessageProcessor({
     userRepo,
     prefsRepo,
@@ -103,10 +116,12 @@ export async function buildApp(): Promise<AppContainer> {
     mediaExtractionService,
     whatsappClient,
     notificationService,
+    docVaultService,
   });
 
   await registerSystemRoutes(app, { notificationLogs, scheduler });
   await registerWebhookRoutes(app, { userRepo, messageRepo, notificationLogs });
+  await registerDocVaultRoutes(app, docVaultService);
 
   return {
     app,
@@ -123,5 +138,6 @@ export async function buildApp(): Promise<AppContainer> {
     proactiveService,
     notificationService,
     incomingProcessor,
+    docVaultService,
   };
 }

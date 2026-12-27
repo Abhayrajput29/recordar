@@ -25,6 +25,9 @@ import { TranscriptionService } from '../transcription/transcription.service';
 import { UserRepository } from '../users/user.repository';
 import { WhatsAppClient } from '../whatsapp/whatsapp.client';
 import { NormalizedIncomingMessage } from '../whatsapp/whatsapp.types';
+import { DocVaultService } from '../docvault/docvault.service';
+import { DocVaultExtractor } from '../docvault/docvault.extractor';
+import { docTypeEmoji, getExpiryStatus } from '../docvault/docvault.types';
 
 export interface IncomingProcessorDeps {
   userRepo: UserRepository;
@@ -40,6 +43,7 @@ export interface IncomingProcessorDeps {
   mediaExtractionService: MediaExtractionService;
   whatsappClient: WhatsAppClient;
   notificationService: NotificationService;
+  docVaultService?: DocVaultService;
 }
 
 export class IncomingMessageProcessor {
@@ -114,6 +118,36 @@ export class IncomingMessageProcessor {
         );
         extractedDocText = ocr;
         contentText = [message.caption, ocr].filter(Boolean).join('\n').trim();
+
+        // Auto-save to DocVault when user explicitly asks via caption
+        if (
+          this.deps.docVaultService &&
+          DocVaultExtractor.hasExplicitSaveKeyword(message.caption)
+        ) {
+          const saved = await this.deps.docVaultService.saveDocument({
+            userId: user.id,
+            timezone: user.timezone,
+            ocrText: ocr,
+            caption: message.caption,
+            filename: message.mediaFilename ?? `doc-${Date.now()}.jpg`,
+            mimeType: message.mediaMimeType ?? media.mimeType,
+            fileBuffer: media.buffer,
+            whatsappMediaId: message.mediaId,
+            sourceMessageId: messageRecordId,
+          });
+          const vaultReply = this.deps.docVaultService.formatSavedReply({
+            ...saved,
+            timezone: user.timezone,
+          });
+          await this.deps.messageRepo.updateProcessingStatus(messageRecordId, 'processed', {
+            extractedText: extractedDocText,
+          });
+          await this.deps.notificationService.sendReply(user, vaultReply, {
+            replyToMessageId: message.whatsappMessageId,
+          });
+          return vaultReply;
+        }
+
         if (!contentText) {
           const reply = "I couldn't find readable text in that image. Should I save a note about it if you share a caption?";
           await this.deps.notificationService.sendReply(user, reply, {
@@ -132,6 +166,37 @@ export class IncomingMessageProcessor {
         );
         extractedDocText = parsed;
         contentText = [message.caption, parsed].filter(Boolean).join('\n').trim();
+
+        // Auto-save PDF/documents to DocVault when caption asks or filename looks like a document
+        if (
+          this.deps.docVaultService &&
+          (DocVaultExtractor.hasExplicitSaveKeyword(message.caption) ||
+            DocVaultExtractor.hasExplicitSaveKeyword(message.mediaFilename))
+        ) {
+          const saved = await this.deps.docVaultService.saveDocument({
+            userId: user.id,
+            timezone: user.timezone,
+            ocrText: parsed,
+            caption: message.caption,
+            filename: message.mediaFilename ?? `document-${Date.now()}.pdf`,
+            mimeType: message.mediaMimeType ?? media.mimeType,
+            fileBuffer: media.buffer,
+            whatsappMediaId: message.mediaId,
+            sourceMessageId: messageRecordId,
+          });
+          const vaultReply = this.deps.docVaultService.formatSavedReply({
+            ...saved,
+            timezone: user.timezone,
+          });
+          await this.deps.messageRepo.updateProcessingStatus(messageRecordId, 'processed', {
+            extractedText: extractedDocText,
+          });
+          await this.deps.notificationService.sendReply(user, vaultReply, {
+            replyToMessageId: message.whatsappMessageId,
+          });
+          return vaultReply;
+        }
+
         if (!contentText) {
           const reply =
             "I couldn't extract text from that document format yet. Try sending a PDF, text file, or forwarding the key text.";
@@ -690,6 +755,58 @@ export class IncomingMessageProcessor {
         }
         const updated = await this.deps.prefsRepo.update(user.id, action.preference_update);
         return `Preferences updated! Language: ${updated.preferred_language}, Timezone: ${updated.timezone}, Daily summary: ${updated.daily_summary_enabled ? `on (${updated.daily_summary_time})` : 'off'}, Proactive suggestions: ${updated.proactive_suggestions_enabled ? 'on' : 'off'}.`;
+      }
+
+      case 'LIST_DOCUMENTS':
+      case 'OPEN_VAULT': {
+        if (!this.deps.docVaultService) {
+          return 'DocVault is not enabled yet.';
+        }
+        const docs = await this.deps.docVaultService.listDocuments(user.id);
+        const vaultUrl = this.deps.docVaultService.buildVaultUrl(user.id);
+        if (docs.length === 0) {
+          return `Your *DocVault* is empty.\n\nSend any photo or PDF (insurance, RC, passport, warranty, prescription) with caption *"save"* to store it and auto-track expiry dates.\n\nOpen vault (1h link): ${vaultUrl}`;
+        }
+        const lines = docs.slice(0, 8).map((d, i) => {
+          const st = getExpiryStatus(d.expiry_date, prefs.timezone);
+          return `${i + 1}. ${docTypeEmoji(d.doc_type)} ${d.title}${d.expiry_date ? ` — ${st.label}` : ''}`;
+        });
+        return `Your *DocVault* (${docs.length} saved):\n${lines.join('\n')}\n\nOpen full vault (1h link): ${vaultUrl}`;
+      }
+
+      case 'SEARCH_DOCUMENTS': {
+        if (!this.deps.docVaultService) {
+          return 'DocVault is not enabled yet.';
+        }
+        const q = action.search_query ?? action.title ?? rawText;
+        const docs = await this.deps.docVaultService.searchDocuments(user.id, q);
+        if (docs.length === 0) {
+          return `I couldn't find any saved document matching "${q}".`;
+        }
+        const lines = docs.slice(0, 3).map((d) => {
+          const st = getExpiryStatus(d.expiry_date, prefs.timezone);
+          const link =
+            d.size_bytes > 0
+              ? `\nDownload (15m link): ${this.deps.docVaultService!.buildFileUrl(user.id, d.id)}`
+              : '';
+          return `${docTypeEmoji(d.doc_type)} *${d.title}*\n${d.doc_type}${d.issuer ? ` • ${d.issuer}` : ''}${d.document_number_masked ? ` • No: ${d.document_number_masked}` : ''}${d.expiry_date ? `\nExpiry: *${d.expiry_date}* (${st.label})` : ''}${link}`;
+        });
+        return lines.join('\n\n');
+      }
+
+      case 'DELETE_DOCUMENT': {
+        if (!this.deps.docVaultService) {
+          return 'DocVault is not enabled yet.';
+        }
+        const q = action.search_query ?? action.title ?? '';
+        const matches = q ? await this.deps.docVaultService.searchDocuments(user.id, q) : [];
+        if (matches.length === 0) {
+          return 'Which document should I delete? Try sending "open vault" to delete it directly.';
+        }
+        const deleted = await this.deps.docVaultService.deleteDocument(matches[0].id, user.id);
+        return deleted
+          ? `Deleted "${deleted.title}" and cancelled its linked expiry reminders.`
+          : "I couldn't find that document.";
       }
 
       case 'UNSUPPORTED_TRIGGER': {
