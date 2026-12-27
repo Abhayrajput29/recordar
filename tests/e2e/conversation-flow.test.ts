@@ -26,6 +26,7 @@ function makeBaseAction(overrides: Partial<AIAnalysisResult['actions'][number]>)
     note_category: null,
     note_tags: null,
     preference_update: null,
+    expense: null,
     confidence: 0.96,
     needs_clarification: false,
     clarification_question: null,
@@ -475,5 +476,179 @@ describe('End-to-end conversation flows', () => {
       expect.any(Object)
     );
     expect(r3).toContain('Sent above as the original file');
+  });
+
+  it('logs expenses, sets budgets, summarizes spending, and deletes last expense', async () => {
+    const logEntry = vi.fn().mockResolvedValue({
+      entry: {
+        id: 'exp-1',
+        amount: 450,
+        currency: 'INR',
+        entry_type: 'expense',
+        category: 'food',
+        description: 'Lunch',
+        merchant: 'Swiggy',
+        payment_method: 'upi',
+      },
+      alerts: [],
+      monthTotalSpent: 450,
+    });
+    const setBudget = vi.fn().mockResolvedValue({
+      id: 'bud-1',
+      category: 'total',
+      monthly_limit: 15000,
+      currency: 'INR',
+    });
+    const formatSummaryReply = vi.fn().mockResolvedValue('📊 *Expense Summary — This Month*\nTotal spent: *₹450*');
+    const deleteExpense = vi.fn().mockResolvedValue({
+      id: 'exp-1',
+      amount: 450,
+      currency: 'INR',
+      description: 'Lunch',
+    });
+
+    const user: UserRecord = {
+      id: 'user-1',
+      whatsapp_user_id: '919876543210',
+      display_name: 'Abhay',
+      timezone: 'Asia/Kolkata',
+      preferred_language: 'en',
+      last_inbound_at: new Date(),
+      created_at: new Date(),
+      updated_at: new Date(),
+    };
+
+    const actions = [
+      makeBaseAction({
+        intent: 'LOG_EXPENSE',
+        expense: {
+          amount: 450,
+          currency: 'INR',
+          entry_type: 'expense',
+          category: 'food',
+          budget_category: null,
+          description: 'Lunch',
+          merchant: 'Swiggy',
+          payment_method: 'upi',
+          spent_at: null,
+          scope: null,
+        },
+      }),
+      makeBaseAction({
+        intent: 'SET_BUDGET',
+        expense: {
+          amount: 15000,
+          currency: 'INR',
+          entry_type: null,
+          category: null,
+          budget_category: 'total',
+          description: null,
+          merchant: null,
+          payment_method: null,
+          spent_at: null,
+          scope: null,
+        },
+      }),
+      makeBaseAction({
+        intent: 'EXPENSE_SUMMARY',
+        expense: {
+          amount: null,
+          currency: null,
+          entry_type: null,
+          category: null,
+          budget_category: null,
+          description: null,
+          merchant: null,
+          payment_method: null,
+          spent_at: null,
+          scope: 'month',
+        },
+      }),
+      makeBaseAction({
+        intent: 'DELETE_EXPENSE',
+        search_query: 'last',
+      }),
+    ];
+
+    let idx = 0;
+    const processor = new IncomingMessageProcessor({
+      userRepo: { findById: vi.fn().mockResolvedValue(user) } as never,
+      prefsRepo: {
+        getOrCreate: vi.fn().mockResolvedValue({
+          timezone: 'Asia/Kolkata',
+          preferred_language: 'en',
+          default_reminder_advance_minutes: 0,
+          proactive_suggestions_enabled: true,
+        }),
+        update: vi.fn(),
+      } as never,
+      messageRepo: {
+        updateProcessingStatus: vi.fn().mockResolvedValue(undefined),
+        findRecentByUser: vi.fn().mockResolvedValue([]),
+      } as never,
+      pendingActionRepo: {
+        findOpenByUser: vi.fn().mockResolvedValue(null),
+        create: vi.fn(),
+        resolve: vi.fn(),
+      } as never,
+      reminderRepo: {
+        listByScope: vi.fn().mockResolvedValue([]),
+        search: vi.fn().mockResolvedValue([]),
+      } as never,
+      reminderService: {} as never,
+      notesService: { listNotes: vi.fn().mockResolvedValue([]) } as never,
+      proactiveService: { buildConflictNote: vi.fn().mockReturnValue(null) } as never,
+      aiEngine: {
+        analyzeMessage: vi.fn().mockImplementation(async () => ({
+          language: 'en',
+          overall_confidence: 0.97,
+          assistant_reply: null,
+          actions: [actions[idx++]],
+        })),
+      },
+      transcriptionService: {} as never,
+      mediaExtractionService: {} as never,
+      expenseService: {
+        logEntry,
+        formatLoggedReply: vi.fn().mockReturnValue('🍽️ Logged *₹450* — Lunch [food • UPI]'),
+        formatListReply: vi.fn(),
+        formatSummaryReply,
+        setBudget,
+        deleteExpense,
+      } as never,
+      whatsappClient: { markAsRead: vi.fn().mockResolvedValue(undefined) } as never,
+      notificationService: { sendReply: vi.fn().mockResolvedValue('wamid.reply') } as never,
+    });
+
+    const r1 = await processor.process({
+      messageRecordId: 'm1',
+      userId: 'user-1',
+      message: makeInbound({ text: 'Paid 450 for lunch on Swiggy via UPI' }),
+    });
+    expect(r1).toContain('₹450');
+    expect(logEntry).toHaveBeenCalledWith(expect.objectContaining({ amount: 450, category: 'food', paymentMethod: 'upi' }));
+
+    const r2 = await processor.process({
+      messageRecordId: 'm2',
+      userId: 'user-1',
+      message: makeInbound({ text: 'Set my monthly budget to 15000' }),
+    });
+    expect(r2).toContain('₹15,000');
+    expect(setBudget).toHaveBeenCalledWith(expect.objectContaining({ category: 'total', monthlyLimit: 15000 }));
+
+    const r3 = await processor.process({
+      messageRecordId: 'm3',
+      userId: 'user-1',
+      message: makeInbound({ text: 'How much did I spend this month?' }),
+    });
+    expect(r3).toContain('Expense Summary');
+
+    const r4 = await processor.process({
+      messageRecordId: 'm4',
+      userId: 'user-1',
+      message: makeInbound({ text: 'Delete last expense' }),
+    });
+    expect(r4).toContain('Deleted expense');
+    expect(deleteExpense).toHaveBeenCalledWith({ userId: 'user-1', searchQuery: 'last' });
   });
 });

@@ -40,6 +40,11 @@ export const intentTypeSchema = z.enum([
   'SEARCH_DOCUMENTS',
   'DELETE_DOCUMENT',
   'OPEN_VAULT',
+  'LOG_EXPENSE',
+  'LIST_EXPENSES',
+  'EXPENSE_SUMMARY',
+  'SET_BUDGET',
+  'DELETE_EXPENSE',
   'UNSUPPORTED_TRIGGER',
   'GENERAL_QUESTION',
   'CLARIFICATION_REQUIRED',
@@ -63,6 +68,68 @@ export const preferenceUpdateSchema = z.object({
   night_hour: z.number().int().min(0).max(23).nullable(),
 });
 
+export const expenseCategorySchema = z.enum([
+  'food',
+  'groceries',
+  'transport',
+  'shopping',
+  'bills',
+  'health',
+  'education',
+  'entertainment',
+  'travel',
+  'rent',
+  'salary',
+  'freelance',
+  'other',
+]);
+
+export const expenseScopeSchema = z.enum([
+  'today',
+  'yesterday',
+  'week',
+  'month',
+  'last_month',
+  'all',
+]);
+
+export const paymentMethodSchema = z.enum([
+  'upi',
+  'cash',
+  'card',
+  'netbanking',
+  'wallet',
+  'other',
+]);
+
+export const expensePayloadSchema = z.object({
+  amount: z.number().positive().max(100000000).nullable(),
+  currency: z.string().nullable(), // 3-letter ISO code, e.g. INR
+  entry_type: z.enum(['expense', 'income']).nullable(),
+  category: expenseCategorySchema.nullable(),
+  budget_category: z
+    .enum([
+      'total',
+      'food',
+      'groceries',
+      'transport',
+      'shopping',
+      'bills',
+      'health',
+      'education',
+      'entertainment',
+      'travel',
+      'rent',
+      'other',
+    ])
+    .nullable(),
+  description: z.string().nullable(),
+  merchant: z.string().nullable(),
+  payment_method: paymentMethodSchema.nullable(),
+  spent_at: z.string().nullable(), // ISO-8601 timestamp with timezone offset
+  scope: expenseScopeSchema.nullable(),
+});
+
 export const extractedActionSchema = z.object({
   intent: intentTypeSchema,
   title: z.string().nullable(),
@@ -83,6 +150,7 @@ export const extractedActionSchema = z.object({
   note_category: z.string().nullable(),
   note_tags: z.array(z.string()).nullable(),
   preference_update: preferenceUpdateSchema.nullable(),
+  expense: expensePayloadSchema.nullable(),
   confidence: z.number().min(0).max(1),
   needs_clarification: z.boolean(),
   clarification_question: z.string().nullable(),

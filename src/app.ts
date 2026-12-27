@@ -28,6 +28,8 @@ import { DocVaultRepository } from './modules/docvault/docvault.repository';
 import { DocVaultExtractor } from './modules/docvault/docvault.extractor';
 import { DocVaultService } from './modules/docvault/docvault.service';
 import { registerDocVaultRoutes } from './modules/docvault/docvault.routes';
+import { ExpenseRepository } from './modules/expenses/expenses.repository';
+import { ExpenseService } from './modules/expenses/expenses.service';
 
 export interface AppContainer {
   app: FastifyInstance;
@@ -45,6 +47,7 @@ export interface AppContainer {
   notificationService: NotificationService;
   incomingProcessor: IncomingMessageProcessor;
   docVaultService: DocVaultService;
+  expenseService: ExpenseService;
 }
 
 export async function buildApp(): Promise<AppContainer> {
@@ -102,6 +105,9 @@ export async function buildApp(): Promise<AppContainer> {
     reminderService
   );
 
+  const expenseRepo = new ExpenseRepository();
+  const expenseService = new ExpenseService(expenseRepo);
+
   const incomingProcessor = new IncomingMessageProcessor({
     userRepo,
     prefsRepo,
@@ -117,6 +123,7 @@ export async function buildApp(): Promise<AppContainer> {
     whatsappClient,
     notificationService,
     docVaultService,
+    expenseService,
   });
 
   await registerSystemRoutes(app, { notificationLogs, scheduler });
@@ -139,5 +146,6 @@ export async function buildApp(): Promise<AppContainer> {
     notificationService,
     incomingProcessor,
     docVaultService,
+    expenseService,
   };
 }

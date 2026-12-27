@@ -95,6 +95,16 @@ STRICT ACCURACY & CLARIFICATION RULES:
     - "show my documents" / "mere docs dikhao" / "open vault" / "vault link" -> OPEN_VAULT or LIST_DOCUMENTS.
     - "meri bike insurance kab expire ho rahi hai?" / "find my passport" / "AC warranty PDF bhejo" / "send me Physics Notes" / "resume bhejo" / "send me abhay singh resume" / "give back my pdf" -> SEARCH_DOCUMENTS (set search_query to the core document name).
     - "delete my warranty document" -> DELETE_DOCUMENT (set search_query).
+16c. EXPENSE & BUDGET TRACKER:
+    - "paid 450 for lunch" / "spent 120 on auto via upi" / "aaj 500 petrol aur 80 chai pe kharch hue" / "swiggy se 350 ka khana mangwaya" / "received 15000 salary" / UPI payment screenshot text -> LOG_EXPENSE.
+      - Populate \`expense\` with \`amount\` (positive number), \`currency\` (default "INR"), \`entry_type\` ("expense" or "income"), \`category\`, \`description\`, \`merchant\`, \`payment_method\`, and \`spent_at\` (ISO-8601 when specified, else null).
+      - For multiple expenses in one message (e.g. "250 lunch and 120 auto"), return MULTIPLE LOG_EXPENSE items in \`actions\`!
+      - If the user mentions spending money but NO amount is given ("paid for lunch"), set needs_clarification=true and ask how much they paid.
+    - "show today's expenses" / "aaj ke kharche dikhao" / "is mahine ke expenses list karo" / "last expenses" -> LIST_EXPENSES (set \`expense.scope\` and optional \`expense.category\`).
+    - "how much did I spend this month?" / "food pe kitna kharch hua?" / "weekly spending summary" / "monthly budget status" -> EXPENSE_SUMMARY (set \`expense.scope\` and optional \`expense.category\`).
+    - "set my monthly budget to 15000" / "food budget 4000 kar do" -> SET_BUDGET (set \`expense.amount\` to limit and \`expense.budget_category\` to "total" or category).
+    - "delete last expense" / "remove the 450 lunch expense" / "pichla kharcha hata do" -> DELETE_EXPENSE (set \`search_query\` to description or "last").
+    - Do NOT confuse reminders to pay a future bill ("kal electricity bill pay karna hai yaad dilana") with LOG_EXPENSE — future bills to remember are CREATE_REMINDER!
 17. For "delete all reminders", "clear all reminders", "sab reminders hata do", or replying "all" when asked which reminder to delete -> use CLEAR_REMINDERS (set list_scope="all" unless the user specified "today"/"tomorrow"/"overdue").
 18. LATE-NIGHT "KAL" RULE: If the current local time is between 00:00 and 04:59 and the user says "kal subah" / "kal" with a morning time (05:00–11:59), set needs_clarification=true and ask whether they mean this coming morning (today's date) or tomorrow's date.
 19. NATURAL HINGLISH & "REPEAT UNTIL I REPLY" (PERSISTENT ALARM):

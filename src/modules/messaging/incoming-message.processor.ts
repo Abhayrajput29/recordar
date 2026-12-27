@@ -28,6 +28,8 @@ import { NormalizedIncomingMessage } from '../whatsapp/whatsapp.types';
 import { DocVaultService } from '../docvault/docvault.service';
 import { DocVaultExtractor } from '../docvault/docvault.extractor';
 import { docTypeEmoji, getExpiryStatus } from '../docvault/docvault.types';
+import { ExpenseService } from '../expenses/expenses.service';
+import { formatMoney } from '../expenses/expenses.types';
 
 export interface IncomingProcessorDeps {
   userRepo: UserRepository;
@@ -44,6 +46,7 @@ export interface IncomingProcessorDeps {
   whatsappClient: WhatsAppClient;
   notificationService: NotificationService;
   docVaultService?: DocVaultService;
+  expenseService?: ExpenseService;
 }
 
 export class IncomingMessageProcessor {
@@ -399,6 +402,7 @@ export class IncomingMessageProcessor {
             note_category: null,
             note_tags: null,
             preference_update: null,
+            expense: null,
             confidence: 1,
             needs_clarification: false,
             clarification_question: null,
@@ -1093,6 +1097,96 @@ export class IncomingMessageProcessor {
         return deleted
           ? `Deleted "${deleted.title}" and cancelled its linked expiry reminders.`
           : "I couldn't find that document.";
+      }
+
+      case 'LOG_EXPENSE': {
+        if (!this.deps.expenseService) {
+          return 'Expense tracking is not enabled yet.';
+        }
+        const exp = action.expense;
+        if (!exp?.amount || exp.amount <= 0) {
+          return action.clarification_question ?? 'How much did you spend (or receive)?';
+        }
+        const parsedDate = exp.spent_at ? DateTime.fromISO(exp.spent_at) : null;
+        const spentAt = parsedDate?.isValid ? parsedDate.toJSDate() : new Date();
+        const description =
+          exp.description?.trim() ||
+          action.title?.trim() ||
+          exp.merchant?.trim() ||
+          exp.category ||
+          'Expense';
+
+        const result = await this.deps.expenseService.logEntry({
+          userId: user.id,
+          timezone: prefs.timezone,
+          amount: exp.amount,
+          currency: exp.currency ?? 'INR',
+          entryType: exp.entry_type ?? 'expense',
+          category: exp.category ?? 'other',
+          description,
+          merchant: exp.merchant ?? null,
+          paymentMethod: exp.payment_method ?? null,
+          spentAt,
+          sourceMessageId: messageRecordId,
+        });
+        return this.deps.expenseService.formatLoggedReply(result);
+      }
+
+      case 'LIST_EXPENSES': {
+        if (!this.deps.expenseService) {
+          return 'Expense tracking is not enabled yet.';
+        }
+        return this.deps.expenseService.formatListReply({
+          userId: user.id,
+          timezone: prefs.timezone,
+          scope: action.expense?.scope ?? 'month',
+          category: action.expense?.category ?? null,
+        });
+      }
+
+      case 'EXPENSE_SUMMARY': {
+        if (!this.deps.expenseService) {
+          return 'Expense tracking is not enabled yet.';
+        }
+        return this.deps.expenseService.formatSummaryReply({
+          userId: user.id,
+          timezone: prefs.timezone,
+          scope: action.expense?.scope ?? 'month',
+          category: action.expense?.category ?? null,
+        });
+      }
+
+      case 'SET_BUDGET': {
+        if (!this.deps.expenseService) {
+          return 'Expense tracking is not enabled yet.';
+        }
+        const limit = action.expense?.amount;
+        if (!limit || limit <= 0) {
+          return 'What monthly budget amount would you like to set?';
+        }
+        const category = action.expense?.budget_category ?? 'total';
+        const budget = await this.deps.expenseService.setBudget({
+          userId: user.id,
+          category,
+          monthlyLimit: limit,
+          currency: action.expense?.currency ?? 'INR',
+        });
+        const label = budget.category === 'total' ? 'monthly budget' : `${budget.category} budget`;
+        return `✅ Set your ${label} to *${formatMoney(budget.monthly_limit, budget.currency)}*. I'll warn you at 80% and 100%.`;
+      }
+
+      case 'DELETE_EXPENSE': {
+        if (!this.deps.expenseService) {
+          return 'Expense tracking is not enabled yet.';
+        }
+        const deleted = await this.deps.expenseService.deleteExpense({
+          userId: user.id,
+          searchQuery: action.search_query ?? action.title ?? null,
+        });
+        if (!deleted) {
+          return "I couldn't find a matching expense to delete.";
+        }
+        return `Deleted expense: *${formatMoney(deleted.amount, deleted.currency)}* — ${deleted.description}.`;
       }
 
       case 'UNSUPPORTED_TRIGGER': {

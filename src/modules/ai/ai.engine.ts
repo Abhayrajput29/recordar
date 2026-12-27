@@ -19,7 +19,7 @@ OUTPUT FORMAT (STRICT JSON OBJECT ONLY — no markdown, no code fences, no extra
   "assistant_reply": string | null,
   "actions": [
     {
-      "intent": "CREATE_REMINDER" | "CREATE_RECURRING_REMINDER" | "CREATE_NOTE" | "SEARCH_NOTES" | "LIST_NOTES" | "UPDATE_NOTE" | "DELETE_NOTE" | "CLEAR_NOTES" | "EXPORT_DATA" | "SEARCH_REMINDERS" | "LIST_REMINDERS" | "UPDATE_REMINDER" | "DELETE_REMINDER" | "CLEAR_REMINDERS" | "SNOOZE_REMINDER" | "COMPLETE_REMINDER" | "UPDATE_PREFERENCE" | "CONFIRM_PENDING" | "DECLINE_PENDING" | "SAVE_DOCUMENT" | "LIST_DOCUMENTS" | "SEARCH_DOCUMENTS" | "DELETE_DOCUMENT" | "OPEN_VAULT" | "UNSUPPORTED_TRIGGER" | "GENERAL_QUESTION" | "CLARIFICATION_REQUIRED",
+      "intent": "CREATE_REMINDER" | "CREATE_RECURRING_REMINDER" | "CREATE_NOTE" | "SEARCH_NOTES" | "LIST_NOTES" | "UPDATE_NOTE" | "DELETE_NOTE" | "CLEAR_NOTES" | "EXPORT_DATA" | "SEARCH_REMINDERS" | "LIST_REMINDERS" | "UPDATE_REMINDER" | "DELETE_REMINDER" | "CLEAR_REMINDERS" | "SNOOZE_REMINDER" | "COMPLETE_REMINDER" | "UPDATE_PREFERENCE" | "CONFIRM_PENDING" | "DECLINE_PENDING" | "SAVE_DOCUMENT" | "LIST_DOCUMENTS" | "SEARCH_DOCUMENTS" | "DELETE_DOCUMENT" | "OPEN_VAULT" | "LOG_EXPENSE" | "LIST_EXPENSES" | "EXPENSE_SUMMARY" | "SET_BUDGET" | "DELETE_EXPENSE" | "UNSUPPORTED_TRIGGER" | "GENERAL_QUESTION" | "CLARIFICATION_REQUIRED",
       "title": string | null,
       "description": string | null,
       "due_at": string (ISO-8601 with timezone offset) | null,
@@ -60,6 +60,18 @@ OUTPUT FORMAT (STRICT JSON OBJECT ONLY — no markdown, no code fences, no extra
         "afternoon_hour": number | null,
         "evening_hour": number | null,
         "night_hour": number | null
+      } | null,
+      "expense": {
+        "amount": number | null,
+        "currency": string (3-letter ISO code, default "INR") | null,
+        "entry_type": "expense" | "income" | null,
+        "category": "food" | "groceries" | "transport" | "shopping" | "bills" | "health" | "education" | "entertainment" | "travel" | "rent" | "salary" | "freelance" | "other" | null,
+        "budget_category": "total" | "food" | "groceries" | "transport" | "shopping" | "bills" | "health" | "education" | "entertainment" | "travel" | "rent" | "other" | null,
+        "description": string | null,
+        "merchant": string | null,
+        "payment_method": "upi" | "cash" | "card" | "netbanking" | "wallet" | "other" | null,
+        "spent_at": string (ISO-8601 with timezone offset) | null,
+        "scope": "today" | "yesterday" | "week" | "month" | "last_month" | "all" | null
       } | null,
       "confidence": number (0 to 1),
       "needs_clarification": boolean,
@@ -196,6 +208,7 @@ export class OpenAIIntentEngine implements AIIntentEngine {
           note_category: null,
           note_tags: null,
           preference_update: null,
+          expense: null,
           confidence: 0,
           needs_clarification: true,
           clarification_question: "I couldn't understand that safely. Could you rephrase it?",
